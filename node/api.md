@@ -294,6 +294,7 @@ const agent = await client.agents.create({
 | `description` | `string` | | |
 | `avatarUrl` | `string` | | 头像 URL |
 | `connectorIds` | `string[]` | | 绑定的连接器 ID；服务端物化成 `default` 版本 manifest 里的 `mcp_servers` 网关条目，因此 `manifest` 里不应自带这些条目 |
+| `accountId` | `string` | | 绑定的 OneID 企业账号 ID。**创建时确定、之后不可变**（服务端无换绑接口）；必须是当前 Uin 在企业授权表中已授权的租户 |
 
 **出参**：`Promise<Agent>`
 
@@ -330,20 +331,29 @@ const agent = await client.agents.create({
 
 **出参**：`Promise<Page<AgentListItem>>`
 
-`AgentListItem` 是 `AgentInfo` 的子集，字段名与类型完全一致：
+`AgentListItem` 对齐服务端列表出参 `AgentItem`（不含 `RoutingSet` / `A2AConfig` /
+`ActiveSessionCount`，需要这些字段用 `agents.get(id)`）：
 
-| 字段 | 类型 |
-|------|------|
-| `AgentId` | `string?` |
-| `AgentName` | `string?` |
-| `Description` | `string?` |
-| `AvatarUrl` | `string?` |
-| `CreatedTime` | `string?` |
-| `ModifiedTime` | `string?` |
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `AgentId` | `string?` | |
+| `AgentName` | `string?` | |
+| `Description` | `string?` | |
+| `AvatarUrl` | `string?` | |
+| `CreatedTime` | `string?` | |
+| `ModifiedTime` | `string?` | |
+| `A2AEnabled` | `boolean?` | 恒回显，「未开启」= `false` 而非缺省 |
+| `A2AEndpoint` | `string?` | 对外 A2A card 发现地址（已注册时） |
+| `A2AStatus` | `string?` | `DRAFT` / `REGISTERED` / `DISABLED` / `NONE` / `UNKNOWN` |
+| `PublicApiEnabled` | `boolean?` | 公网链接访问开关，恒回显 |
+| `PublicApiUrl` | `string?` | 公网访问地址 |
+| `CreatorUin` | `string?` | 创建人 UIN |
+| `SessionCount` | `number?` | 历史会话总数（含全部状态） |
+| `Model` | `string?` | 最新版本的模型标识（尚无版本时缺省） |
+| `LatestVersionId` | `string?` | 最新版本 ID（尚无版本时缺省） |
+| `LatestVersionName` | `string?` | 最新版本名（尚无版本时缺省） |
 
-需要完整字段用 `agents.get(id)`。
-
-手动翻页时用导出的 `MAX_PAGE_LIMIT`（200）收敛 `limit` —— 超过上限服务端会直接截断，与预期的翻页步长不一致会导致重复或漏读：
+手动翻页时用导出的 `MAX_PAGE_LIMIT`（200）收敛 `limit` —— 超过上限服务端会静默截断，与预期的翻页步长不一致会导致重复或漏读：
 
 ```ts
 import { MAX_PAGE_LIMIT } from '@tencent-ai/managed-agent-sdk';
@@ -356,6 +366,10 @@ for (;;) {
     if (page.items.length === 0 || offset >= page.totalCount) break;
 }
 ```
+
+两个例外域的上限是 **100** 且由 SDK 本地拦截（超限直接抛 `ValidationError`）：
+`session.messages()`（Tracing 域）与 `models.list()`（builtin 域，服务端会静默
+截断到 100，按原步长翻页会漏读）。
 
 ### Agent 实例属性
 
@@ -381,6 +395,9 @@ for (;;) {
 | `agentName` | `string` | 2~32 字符 |
 | `description` | `string` | |
 | `avatarUrl` | `string` | |
+
+三个字段全缺省时 SDK **本地**抛 `ValidationError`（服务端
+`InvalidParameter.NoUpdatableField`），不发请求。
 
 **出参**：`Promise<AgentInfo>`
 
@@ -531,6 +548,10 @@ SDK 本地前置校验（与服务端规则一致）：
 | `connectorIds` | `string[]`（服务端物化成 manifest 里的 `mcp_servers` 网关条目；空数组等同省略） |
 
 **出参**：`Promise<VersionInfo>`
+
+全部字段缺省时 SDK **本地**抛 `ValidationError`（服务端
+`InvalidParameter.NoUpdatableField`）—— `connectorIds` 计入可更新字段，
+只改连接器是合法诉求。
 
 `prod` 版本已冻结 —— SDK 依据快照的 `VersionType === 'PROD'` **本地**抛
 `ValidationError`，不发请求；快照未带该字段时不拦，交由服务端裁决。
@@ -1005,10 +1026,19 @@ SDK 本地校验 `endpoint`：非法 URL、非 http(s)、或内网地址（`loca
 
 | 方法 | 入参 | 出参 |
 |------|------|------|
-| `bind(a2aAgentId, opts?)` | `string`、`RequestOpts?` | `Promise<{ bindingId: string }>` |
-| `unbind(bindingId, opts?)` | `string`、`RequestOpts?` | `Promise<void>` |
-| `list(opts?)` | `PageOpts?` | `Promise<Page<ExternalAgentInfo>>`（下发 `Bound=BOUND`） |
+| `bind(a2aAgentId, opts?)` | `string`、`BindExternalAgentOpts?` | `Promise<{ bindingId: string; status: string }>` |
+| `unbind(bindingId, opts?)` | `string`、`UnbindExternalAgentOpts?` | `Promise<{ status: string }>` |
+| `list(opts?)` | `ListExternalAgentsOpts?` | `Promise<Page<ExternalAgentInfo>>`（默认 `bound='BOUND'`） |
 | `get(a2aAgentId, opts?)` | `string`、`RequestOpts?` | `Promise<ExternalAgentInfo>` |
+
+`BindExternalAgentOpts` / `UnbindExternalAgentOpts` / `ListExternalAgentsOpts` 的
+公共字段 `versionId`：指定绑定落在父 Agent 的哪个版本，**缺省落在当前编辑版本
+（default）**。绑定按 `(AgentId, VersionId)` 存储 —— 在 test 版本上绑定必须显式
+传 `versionId`，缺省会落进 default，读起来像没绑上。注意指定**已发布**版本会直接
+改变该版本的运行时行为（prod 本是发版时刻的冻结快照）。
+
+`ListExternalAgentsOpts` 额外支持 `bound: 'BOUND' | 'UNBOUND' | 'ALL'`（默认
+`BOUND`）：`ALL` 不下发 filter，走服务端缺省返回合并全集（含通配行）。
 
 `ExternalAgentInfo`：
 
@@ -1070,8 +1100,8 @@ const { referencedVersionCount } = await client.sandboxTemplates.delete(tpl.Temp
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `displayName` | `string` | ✅ | 规格名称，≤128 字符，可重复 |
-| `description` | `string` | | ≤512 字符 |
+| `displayName` | `string` | ✅ | 规格名称，≤128 **字节**（UTF-8，约 42 个中文），可重复 |
+| `description` | `string` | | ≤512 **字节**（UTF-8，约 170 个中文） |
 | `agsRegion` | `string` | | 缺省取 client region；AGS 是地域级资源，不可迁移 |
 | `networkMode` | `'PUBLIC' \| 'VPC'` | | 默认 `PUBLIC` |
 | `vpcId` | `string` | VPC 必填 | 客户 VPC |
@@ -1097,9 +1127,9 @@ const { referencedVersionCount } = await client.sandboxTemplates.delete(tpl.Temp
 
 **本地校验**（不发请求，抛 `ValidationError`）：
 
-- `displayName` 必填、≤128；`description` ≤512
+- `displayName` 必填、≤128 **字节**（UTF-8）；`description` ≤512 **字节**（服务端 Go `len()` 数字节，中文按 3 字节计）
 - VPC 模式：`vpcId`/`subnetIds`/`securityGroupIds` 三样必填
-- `subnetIds > 1`、`securityGroupIds > 3` 拒绝
+- `subnetIds`、`securityGroupIds` 先去空白、去重再计数（与服务端 `dedupNonEmpty` 同口径），超过 1 / 3 拒绝
 - **PUBLIC 模式传 VPC 参数显式拒绝**（服务端会静默丢弃，易造成「以为配了隔离实际没有」的误解）
 
 ### `client.sandboxTemplates.list(opts?)`
@@ -1343,7 +1373,7 @@ try {
 
 ### 入参类型
 
-`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`RegisterExternalAgentOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`SortOpts`、`A2ASkill`、`BuiltinModel`
+`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`RegisterExternalAgentOpts`、`BindExternalAgentOpts`、`UnbindExternalAgentOpts`、`ListExternalAgentsOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`SortOpts`、`A2ASkill`、`BuiltinModel`
 
 ManifestBuilder 相关：`ManifestMcpServer`、`ManifestA2ASkill`、`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRefType`、`SkillRefInput`、`ExpertRefInput`
 
@@ -1362,3 +1392,5 @@ ManifestBuilder 相关：`ManifestMcpServer`、`ManifestA2ASkill`、`ManifestSki
 | `DEFAULT_API_VERSION` | `'2026-07-09'` |
 | `DEFAULT_REGION` | `'ap-beijing'` |
 | `MANIFEST_VERSION` | `'2.0'` |
+| `MAX_PAGE_LIMIT` | `200` |
+| `MODEL_LIST_MAX_PAGE_LIMIT` | `100` |

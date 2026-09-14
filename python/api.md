@@ -103,11 +103,11 @@ await client.agents.create(CreateAgentOpts(agent_name="x", model=model_id))
 
 ### 时间格式
 
-所有时间字段都是 RFC3339 字符串。Session / 消息域**无值时字段缺省**，用 `.get()` 判空即可。
+所有时间字段都是 RFC3339 字符串。Agent / Version / Session / 消息域**无值时字段缺省**，用 `.get()` 判空即可。
 
-> ⚠️ Agent / Version 域的时间零值可能是 `'0001-01-01T00:00:00Z'` 而非缺省 —— 判空要检查前缀：
+> ⚠️ 沙箱模板域例外 —— 它的 `CreatedTime` / `ModifiedTime` 由 Go `time.Time` 序列化且不带 `omitempty`，零值会输出看似合法的 `'0001-01-01T00:00:00Z'`，判空要检查前缀：
 > ```python
-> t = info.get("CreatedTime")
+> t = tpl.get("CreatedTime")
 > valid = t if t and not t.startswith("0001-01-01") else None
 > ```
 
@@ -340,6 +340,7 @@ agent = await client.agents.create(CreateAgentOpts(
 | `description` | `str \| None` | | |
 | `avatar_url` | `str \| None` | | |
 | `connector_ids` | `list[str] \| None` | | 绑定的连接器 ID。服务端把每个连接器物化成一条 `mcp_servers` 网关条目写进 `default` 版本的 manifest，因此 `manifest` 里**不应**自带这些条目。空列表与省略等价 |
+| `account_id` | `str \| None` | | 绑定的 OneID 企业账号 ID。**创建时确定、之后不可变**（服务端无换绑接口）；必须是当前 Uin 在企业授权表中已授权的租户 |
 
 **出参**：`Agent`
 
@@ -362,9 +363,14 @@ agent = await client.agents.create(CreateAgentOpts(
 **入参**：`PageOpts`
 **出参**：`Page[AgentListItem]`
 
-`AgentListItem` 是 `AgentInfo` 的子集：`AgentId` / `AgentName` / `Description` / `AvatarUrl` / `CreatedTime` / `ModifiedTime`。需要完整字段用 `get()`。
+`AgentListItem` 对齐服务端列表出参 `AgentItem`（不含 `RoutingSet` / `A2AConfig` /
+`ActiveSessionCount`，需要这些字段用 `get()`）：`AgentId` / `AgentName` /
+`Description` / `AvatarUrl` / `CreatedTime` / `ModifiedTime` / `A2AEnabled` /
+`A2AEndpoint` / `A2AStatus` / `PublicApiEnabled` / `PublicApiUrl` / `CreatorUin` /
+`SessionCount` / `Model` / `LatestVersionId` / `LatestVersionName`。其中最新版本
+摘要三项让列表场景无需对每个 Agent 再调 `get()`。
 
-手动翻页时用导出的 `MAX_PAGE_LIMIT`（200）收敛 `limit` —— 超过上限服务端会直接截断，与预期的翻页步长不一致会导致重复或漏读：
+手动翻页时用导出的 `MAX_PAGE_LIMIT`（200）收敛 `limit` —— 超过上限服务端会静默截断，与预期的翻页步长不一致会导致重复或漏读：
 
 ```python
 from managed_agent_sdk import MAX_PAGE_LIMIT, PageOpts
@@ -378,6 +384,10 @@ while True:
     if not page.items or offset >= page.total_count:
         break
 ```
+
+两个例外域的上限是 **100** 且由 SDK 本地拦截（超限直接抛 `ValidationError`）：
+`session.messages()`（Tracing 域）与 `models.list()`（builtin 域，服务端会静默
+截断到 100，按原步长翻页会漏读）。
 
 ### Agent 属性
 
@@ -398,6 +408,9 @@ while True:
 
 **入参** `UpdateAgentOpts`：`agent_name` / `description` / `avatar_url`（均可选，只传要改的）
 **出参**：`AgentInfo`
+
+三个字段全为 `None` 时 SDK **本地**抛 `ValidationError`（服务端
+`InvalidParameter.NoUpdatableField`），不发请求。
 
 ### `agent.update_routing(routing, opts=None)`
 
@@ -530,6 +543,10 @@ await agent.update_routing([
 | `connector_ids` | `list[str] \| None` | 绑定的连接器 ID。服务端物化成 `mcp_servers` 网关条目写进 manifest，故 `manifest` 里**不应**自带这些条目。空列表与省略等价 |
 
 **出参**：`VersionInfo`
+
+全部字段为 `None` 时 SDK **本地**抛 `ValidationError`（服务端
+`InvalidParameter.NoUpdatableField`）—— `connector_ids` 计入可更新字段，
+只改连接器是合法诉求。
 
 `PROD` 版本已冻结 —— SDK 依据快照里的 `VersionType` **本地**抛
 `ValidationError`，不发请求；快照未带该字段时不拦，交由服务端裁决。
@@ -897,10 +914,19 @@ SDK 本地校验 `endpoint`：非法 URL、非 http(s)、或内网地址（`loca
 
 | 方法 | 入参 | 出参 |
 |------|------|------|
-| `bind(a2a_agent_id, opts=None)` | `str` | `BindResult(binding_id=...)` |
-| `unbind(binding_id, opts=None)` | `str` | `None` |
-| `list(opts=None)` | `PageOpts?` | `Page[ExternalAgentInfo]`（下发 `Bound=BOUND`） |
-| `get(a2a_agent_id, opts=None)` | `str` | `ExternalAgentInfo` |
+| `bind(a2a_agent_id, opts=None)` | `str`、`BindExternalAgentOpts \| None` | `BindResult(binding_id=..., status=...)` |
+| `unbind(binding_id, opts=None)` | `str`、`UnbindExternalAgentOpts \| None` | `UnbindResult(status=...)` |
+| `list(opts=None)` | `ListExternalAgentsOpts \| None` | `Page[ExternalAgentInfo]`（默认 `bound="BOUND"`） |
+| `get(a2a_agent_id, opts=None)` | `str`、`RequestOpts \| None` | `ExternalAgentInfo` |
+
+`BindExternalAgentOpts` / `UnbindExternalAgentOpts` / `ListExternalAgentsOpts` 的
+公共字段 `version_id`：指定绑定落在父 Agent 的哪个版本，**缺省落在当前编辑版本
+（default）**。绑定按 `(AgentId, VersionId)` 存储 —— 在 test 版本上绑定必须显式
+传 `version_id`，缺省会落进 default，读起来像没绑上。注意指定**已发布**版本会直接
+改变该版本的运行时行为（prod 本是发版时刻的冻结快照）。
+
+`ListExternalAgentsOpts` 额外支持 `bound: Literal["BOUND", "UNBOUND", "ALL"]`
+（默认 `BOUND`）：`ALL` 不下发 filter，走服务端缺省返回合并全集（含通配行）。
 
 `ExternalAgentInfo`：`A2AAgentId` / `BindingId`（仅已绑定）/ `Name` / `Description` / `IconUrl` / `Endpoint` / `A2AVersion` / `A2ASkillSet` / `Bound`
 
@@ -953,13 +979,13 @@ print(result.referenced_version_count)
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `display_name` | `str` | ✅ | 规格名称，≤128 字符，可重复 |
-| `description` | `str` | | ≤512 字符 |
+| `display_name` | `str` | ✅ | 规格名称，≤128 **字节**（UTF-8，约 42 个中文），可重复 |
+| `description` | `str` | | ≤512 **字节**（UTF-8，约 170 个中文） |
 | `ags_region` | `str` | | 缺省取 client region；AGS 是地域级资源，不可迁移 |
 | `network_mode` | `'PUBLIC' \| 'VPC'` | | 默认 `PUBLIC` |
 | `vpc_id` | `str` | VPC 必填 | 客户 VPC |
-| `subnet_ids` | `list[str]` | VPC 必填 | **最多 1 个** |
-| `security_group_ids` | `list[str]` | VPC 必填 | **最多 3 个** |
+| `subnet_ids` | `list[str]` | VPC 必填 | **最多 1 个**（先去空白、去重再计数） |
+| `security_group_ids` | `list[str]` | VPC 必填 | **最多 3 个**（先去空白、去重再计数） |
 
 **出参**：`CreateSandboxTemplateResult` —— **窄出参**，只有五个字段：
 
@@ -976,9 +1002,10 @@ print(result.referenced_version_count)
 
 > ⚠️ AGS 受理失败时**不抛异常**，返回 `Status='FAILED'` 的记录（服务端有意设计）。
 
-**本地校验**（不发请求，抛 `ValidationError`）：`display_name` 必填且 ≤128；VPC 模式
-三样必填；`subnet_ids > 1`、`security_group_ids > 3` 拒绝；**PUBLIC 模式传 VPC 参数
-显式拒绝**（服务端会静默丢弃，易造成误解）。
+**本地校验**（不发请求，抛 `ValidationError`）：`display_name` 必填且 ≤128 **字节**
+（UTF-8，服务端 Go `len()` 数字节）；VPC 模式三样必填；`subnet_ids` /
+`security_group_ids` 先去空白、去重再计数（与服务端 `dedupNonEmpty` 同口径），
+超过 1 / 3 拒绝；**PUBLIC 模式传 VPC 参数显式拒绝**（服务端会静默丢弃，易造成误解）。
 
 ### `client.sandbox_templates.list(opts=None, *, network_mode=None, status=None)`
 
@@ -1166,5 +1193,6 @@ client = ManagedAgentClient(ClientOpts(
 | `DEFAULT_REGION` | `"ap-beijing"` |
 | `DEFAULT_TIMEOUT_MS` | `30000` |
 | `MAX_PAGE_LIMIT` | `200` |
+| `MODEL_LIST_MAX_PAGE_LIMIT` | `100` |
 | `MAX_MESSAGE_LIMIT` | `100` |
 | `MANIFEST_VERSION` | `"2.0"` |
