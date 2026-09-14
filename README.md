@@ -59,19 +59,6 @@ Skill 管理、Expert 管理、ScheduledTask 定时任务、ChannelBinding、Mon
 
 **会话即沙箱，会计费。** 创建会话每次都拉起一个真实沙箱，按时长计费，用完记得断开连接。
 
-## 预发布版本
-
-每日构建的预发布版本在两个包管理器里默认都装不到，需要显式指定：
-
-| 包 | 版本号形态 | 安装 |
-|---|---|---|
-| npm | `0.1.0-next.<hash7>.<YYYYMMDDHHMM>` | `npm i @tencent-ai/managed-agent-sdk@next` |
-| PyPI | `0.1.0.dev<YYYYMMDDHHMM>` | `pip install --pre managed-agent-sdk` |
-
-npm 侧版本号带 commit 前缀便于定位提交，PyPI 侧不带，因为 PEP 440 的 local version（`+hash`）禁止上传。
-
-预发布版本不保证接口稳定，生产环境请使用正式版本。
-
 ## 变更记录
 
 | 语言 | 变更记录 |
