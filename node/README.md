@@ -304,16 +304,10 @@ await agent.a2a.disable();
 ### A2A Outbound（调用外部 Agent）
 
 ```ts
-// 租户级：注册
-const { a2aAgentId } = await client.externalAgents.register({
-    name: '外部助手',
-    endpoint: 'https://a2a.partner.com',
-    skills: [{ id: 'sk-1', name: '翻译' }],
-    credential: { Authorization: 'Bearer xxx' },
-});
+// 租户级：发现可绑定的外部 Agent
 // agentId 是必填位置参数：绑定状态的归属主体
-await client.externalAgents.listAvailable(agentId, { offset?, limit? });
-await client.externalAgents.unregister(a2aAgentId);
+const available = await client.externalAgents.listAvailable(agentId, { offset?, limit? });
+const a2aAgentId = available.items[0].A2AAgentId;
 
 // Agent 级：绑定
 const { bindingId } = await agent.externalAgents.bind(a2aAgentId);
@@ -321,8 +315,6 @@ await agent.externalAgents.list();
 await agent.externalAgents.get(a2aAgentId);
 await agent.externalAgents.unbind(bindingId);
 ```
-
-`register()` 会本地拦截内网地址（`localhost` / `10.x` / `192.168.x` / `169.254.169.254` 等），降低把内部服务误注册为外部 A2A 的风险。真正的 SSRF 防线在服务端。
 
 ### 内置模型
 

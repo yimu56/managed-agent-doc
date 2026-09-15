@@ -246,7 +246,7 @@ Python 会硬失败。补丁**只放宽已实测确认缺失的字段**，其余
 | `agents` | — | Agent 管理，见 §5 |
 | `sessions` | — | 跨 Agent 会话查询，见 §7.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
-| `external_agents` | `ExternalAgentRegistry` | 外部 Agent 注册，见 §10.1 |
+| `external_agents` | `ExternalAgentRegistry` | 外部 Agent 注销与发现，见 §10.1 |
 | `sandbox_templates` | `SandboxTemplateRegistry` | 沙箱模板管理，见 §11 |
 | `aclose()` | `async` | 关闭连接池 |
 
@@ -880,26 +880,6 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 ### 10.1 租户级：`client.external_agents`
 
-#### `register(opts)`
-
-**入参** `RegisterExternalAgentOpts`：
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `name` | `str` | ✅ | 展示名 |
-| `endpoint` | `str` | ✅ | http(s) 绝对 URL |
-| `description` | `str \| None` | | |
-| `skills` | `list[A2ASkill]` | | 只取 `id` / `name` / `description` |
-| `credential` | `dict[str, str] \| None` | | 如 `{"Authorization": "Bearer xxx"}`，出参不回显 |
-
-SDK 本地校验 `endpoint`：非法 URL、非 http(s)、或内网地址（`localhost`、`127.*`、`10.*`、`192.168.*`、`172.16-31.*`、`169.254.*`、`0.*`、`::1`、`fe80:`、`fc00:`、`.internal`、`.local`）抛 `ValidationError`。
-
-**出参**：`RegisterResult(a2a_agent_id=...)`
-
-> ⚠️ 非幂等：重复调用会注册出多个外部 Agent。
->
-> ⚠️ 服务端当前会把请求体全量写入 Info 日志，`credential` 明文落盘。生产环境慎用长期有效凭证。
-
 #### `unregister(a2a_agent_id, opts=None)`
 
 > ⚠️ **会连带删除该 Agent 的所有绑定关系**。重复注销抛 `NotFoundError`。
@@ -1095,7 +1075,7 @@ manifest = (
 
 ### `NetworkError` 要特别对待
 
-它意味着**无法判断服务端是否已执行**。重试非幂等操作（创建 Agent / 版本 / 会话、注册外部 Agent）前，应先调对应查询接口确认状态。
+它意味着**无法判断服务端是否已执行**。重试非幂等操作（创建 Agent / 版本 / 会话）前，应先调对应查询接口确认状态。
 
 ```python
 from managed_agent_sdk import ConflictError, NetworkError, NotFoundError
@@ -1177,7 +1157,7 @@ client = ManagedAgentClient(ClientOpts(
 
 ### 入参类型（`dataclass`，snake_case）
 
-`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`RegisterExternalAgentOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`、`ManifestMcpServer`、`ManifestA2ASkill`
+`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`、`ManifestMcpServer`、`ManifestA2ASkill`
 
 ### 配置类型
 

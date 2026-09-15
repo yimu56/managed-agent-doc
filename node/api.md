@@ -189,7 +189,7 @@ interface Filter {
 | `agents` | — | Agent 管理，见 §4 |
 | `sessions` | — | 跨 Agent 会话查询，见 §6.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
-| `externalAgents` | `ExternalAgentRegistry` | 外部 Agent 注册，见 §9.1 |
+| `externalAgents` | `ExternalAgentRegistry` | 外部 Agent 注销与发现，见 §9.1 |
 
 ### `client.capi.call(action, params, opts?)`
 
@@ -985,24 +985,6 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 
 ### 9.1 租户级：`client.externalAgents`
 
-#### `register(opts)`
-
-**入参** `RegisterExternalAgentOpts`：
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `name` | `string` | ✅ | 展示名 |
-| `endpoint` | `string` | ✅ | http(s) 绝对 URL |
-| `description` | `string` | | |
-| `skills` | `A2ASkill[]` | | 只取 `id` / `name` / `description` |
-| `credential` | `Record<string, string>` | | 如 `{ Authorization: 'Bearer xxx' }`，出参不回显 |
-
-SDK 本地校验 `endpoint`：非法 URL、非 http(s)、或内网地址（`localhost`、`127.*`、`10.*`、`192.168.*`、`172.16-31.*`、`169.254.*`、`::1`、`fe80:`、`fc00:`、`.internal`、`.local`）抛 `ValidationError`。
-
-**出参**：`Promise<{ a2aAgentId: string }>`
-
-> ⚠️ 非幂等：重复调用会注册出多个外部 Agent。
-
 #### `unregister(a2aAgentId, opts?)`
 
 **入参**：`a2aAgentId: string`、`opts?: RequestOpts`
@@ -1057,7 +1039,7 @@ SDK 本地校验 `endpoint`：非法 URL、非 http(s)、或内网地址（`loca
 凭证不回显。`unbind` 用 `bind` 返回的 `bindingId`。
 
 > 技能集合字段是 **`A2ASkillSet`**、标识字段是 **`A2ASkillId`**（服务端标识统一
-> `XxxId` 形态），不再是 `Skills` / `Id`。注册入参同理。
+> `XxxId` 形态），不再是 `Skills` / `Id`。
 
 ---
 
@@ -1286,7 +1268,7 @@ const manifest = new ManifestBuilder()
 
 ### `NetworkError` 要特别对待
 
-它意味着**无法判断服务端是否已执行**。重试非幂等操作（创建 Agent / 版本 / 会话、注册外部 Agent）前，应先调对应的查询接口确认状态。
+它意味着**无法判断服务端是否已执行**。重试非幂等操作（创建 Agent / 版本 / 会话）前，应先调对应的查询接口确认状态。
 
 ```ts
 import { ConflictError, NetworkError, NotFoundError } from '@tencent-ai/managed-agent-sdk';
@@ -1373,7 +1355,7 @@ try {
 
 ### 入参类型
 
-`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`RegisterExternalAgentOpts`、`BindExternalAgentOpts`、`UnbindExternalAgentOpts`、`ListExternalAgentsOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`SortOpts`、`A2ASkill`、`BuiltinModel`
+`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`BindExternalAgentOpts`、`UnbindExternalAgentOpts`、`ListExternalAgentsOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`SortOpts`、`A2ASkill`、`BuiltinModel`
 
 ManifestBuilder 相关：`ManifestMcpServer`、`ManifestA2ASkill`、`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRefType`、`SkillRefInput`、`ExpertRefInput`
 
