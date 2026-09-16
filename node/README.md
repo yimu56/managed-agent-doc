@@ -47,10 +47,14 @@ const agent = await client.agents.create({
         .build(),
 });
 
-// 2. 创建测试版本
-const version = await agent.versions.create({ versionType: 'test' });
+// 2. 创建测试版本（manifest 服务端必填）
+const version = await agent.versions.create({
+    manifest: new ManifestBuilder()
+        .systemPrompt('你是日志分析专家，回答简洁。')
+        .build(),
+});
 
-// 3. 创建会话（拉起沙箱，按时长计费）
+// 3. 创建会话（拉起真实沙箱，不会自动回收 —— 尽量复用）
 const session = await agent.sessions.create({ versionId: version.versionId });
 
 // 4. 对话
@@ -81,9 +85,9 @@ agent.snapshot.AgentId      // ✅ 与云 API 文档一致
 agent.snapshot.agentId      // ❌ 不存在
 ```
 
-这样你能拿云 API 文档和抓包直接对照排查。**入参**则是 camelCase 便利层（`agentName` / `versionType`），因为入参属 SDK 设计自由度，不涉及与文档对照。
+这样你能拿云 API 文档和抓包直接对照排查。**入参**则是 camelCase 便利层（`agentName` / `versionId`），入参形态由 SDK 定义，不涉及与文档对照。
 
-代价是服务端的几个契约缺陷会直接暴露给你，见下方[已知问题](#已知问题)。
+一些容易踩的行为细节见下方[注意事项](#注意事项)。
 
 ### ② 不做控制面自动重试
 
@@ -93,9 +97,18 @@ agent.snapshot.agentId      // ❌ 不存在
 
 唯一例外是 ACP SSE 断线重连（`Last-Event-ID` 断点续传，**不重放 prompt**）—— 那是连接层状态恢复，与请求重试是两回事。
 
-### ③ 会话即沙箱，会计费
+### ③ 会话即沙箱，且不会自动回收
 
-`sessions.create()` 每次调用都拉起一个真实沙箱，按时长计费。用完记得 `disconnect()`。
+`sessions.create()` 每次调用都拉起一个**真实沙箱**，占用计算与磁盘资源。
+
+⚠️ **`disconnect()` 只断 ACP 连接，不释放沙箱** —— 会话仍在服务端存活。而且：
+
+- 服务端**没有**销毁 / 归档会话的接口（Session 域只有 create / describe / list / migrate 四个 Action）
+- **没有**空闲超时自动回收 —— `IDLE` 只表示「上一轮对话结束」，是秒级翻转的轮次状态，沙箱照常满血运行
+- `ARCHIVED` 状态**无法主动进入**，只由服务端在异常路径下写入
+
+所以循环建会话会持续堆积沙箱。测试脚本尤其容易踩 —— 复用同一个会话，不要每次都新建。
+需要批量清理时目前只能走控制台。
 
 ---
 
@@ -106,25 +119,23 @@ agent.snapshot.agentId      // ❌ 不存在
 | 域 | 覆盖 |
 |---|---|
 | Agent 增删改查 / 流量分发 | ✅ |
-| 版本管理（default / test / prod） | ✅ |
+| 版本管理（配置快照与切流） | ✅ |
 | 会话与 ACP 对话 | ✅ |
 | A2A Inbound（对外提供能力） | ✅ |
 | A2A Outbound（调用外部 Agent） | ✅ |
+| 连接器 / 技能 / 专家的**查询与配置** | ✅ |
+
+最后一项只覆盖「查列表 → 配到 Agent 上」，**不含创建与编辑**。
 
 **以下域不在 SDK 范围内**，请用控制台或直接调云 API：
 
 ```
-Skill 管理        Expert 管理       ScheduledTask 定时任务
-ChannelBinding    Monitor 监控      Entitlement 权益
+Skill / Expert / Connector 的创建与编辑    ScheduledTask 定时任务
+ChannelBinding    Monitor 监控             Entitlement 权益
 ```
 
-Manifest 里可以**引用**已有 skill / expert（填 ID），但创建与管理它们需走控制台。
-
-需要调用未封装的 Action 时用逃生舱：
-
-```ts
-await client.capi.call('DescribeSkillList', { Offset: 0, Limit: 20 });
-```
+这些 Action 需要自行用腾讯云官方 SDK 调用 —— 本 SDK **不提供透传入口**，
+底层的云 API 客户端不对外导出。
 
 ---
 
@@ -171,30 +182,21 @@ agent.agentId / agent.agentName / agent.snapshot / agent.routing
 ### 版本
 
 ```ts
-await agent.versions.create({ versionType: 'test' | 'prod', model?, manifest?, description?, sandboxTemplateId? });
-await agent.versions.createFromSource({ sourceVersionId, versionType, ... });
-// VersionType filter 的值是大写枚举（DEFAULT / TEST / PROD）
-await agent.versions.list({ filters: [{ name: 'VersionType', values: ['PROD'] }] });
+await agent.versions.create({ manifest, model?, description? });
+await agent.versions.createFromSource({ sourceVersionId, model?, manifest?, description? });
+await agent.versions.list({ offset?, limit?, filters? });
 await agent.versions.get(versionId);
 
-await version.update({ model?, manifest?, description?, sandboxTemplateId?, connectorIds? });
+await version.update({ model?, manifest?, description?, connectorIds? });
 ```
 
-三态模型：
+`versions.create()` 的 `manifest` **服务端必填**（空值会被 SDK 本地
+`ValidationError` 拦截，不发请求）。要从已有版本派生用 `createFromSource()`，
+那里 `manifest` 不传即沿用源版本。
 
-| 出参 `VersionType` | 产生方式 | 可编辑 |
-|---|---|---|
-| `DEFAULT` | `agents.create()` 时自动创建，唯一 | ✅ |
-| `TEST` | `versions.create({ versionType: 'test' })` | ✅ |
-| `PROD` | `versions.create({ versionType: 'prod' })` | ❌ 冻结 |
+已发布的版本是冻结的，调 `update()` 会被 SDK 本地拦截，省一次注定失败的往返。
 
-入参 `versionType` 用小写（SDK 转 `IsTest` 下发），读回来的 `VersionType` 是大写枚举。
-
-**`versionType` 强制必填** —— 服务端入参是 `IsTest: boolean`，漏传即 `false` 即发布 prod。SDK 要求显式指定，杜绝"漏传静默发正式版"。
-
-`prod` 版本调 `update()` 会被 SDK 本地拦截（按 `VersionType === 'PROD'` 判定），省一次注定失败的往返。
-
-⚠️ **创建 prod 版本不等于对外生效** —— 需再调 `agent.updateRouting()` 切流。
+⚠️ **创建版本不等于对外生效** —— 需再调 `agent.updateRouting()` 切流。
 
 ### 会话
 
@@ -207,7 +209,7 @@ await client.sessions.list({ sortBy?, sortDirection? });  // 全租户
 
 // 控制面
 await session.info();
-await session.messages({ limit: 100, eventTypes: ['USER', 'ASSISTANT'] });  // limit ≤ 100
+await session.messages({ limit: 100, eventTypes: ['USER', 'ASSISTANT'] });
 await session.migrate(versionId);  // 原沙箱热更新配置，sessionId 不变
 
 // 数据面
@@ -222,6 +224,9 @@ session.connectionState   // 'CLOSED' | 'CONNECTING' | 'OPEN' | ...
 ```
 
 `prompt()` 未连接时会自动 `connect()`。同一 session 的并发 `prompt` 自动排队（ACP 协议要求），无需自己加锁。
+
+全部列表方法的 `limit` 上限统一为 **100**（导出常量 `MAX_PAGE_LIMIT`），超限由 SDK
+本地抛 `ValidationError`、不发请求。手动翻页直接用这个常量作步长。
 
 `prompt()` **没有请求超时** —— 服务端不响应时会一直等待。需要上限请传 `signal`（`AbortSignal.timeout(ms)`），SDK 会在 abort 时向服务端发 `session/cancel`。
 
@@ -254,12 +259,12 @@ const res = await session.prompt([
 
 ```
 CreateAgentSession（云 API，TC3 签名）
-    → { SessionId, ChatEndpoint }
+    → { SessionId, EndpointSet }
 
 DescribeUserAccessToken（云 API）
     → OneID access_token（用户级，跨 session 复用；SDK 内部缓存 + 临期刷新 + 并发合并）
 
-ACP 建连：{ChatEndpoint}/v1/agents/acp
+ACP 建连：{EndpointSet[0].Url}/v1/agents/acp
     Authorization: Bearer <oneid-token>
     X-Auth-Method: oneid
     X-Agent-Session-Id: <sessionId>
@@ -267,7 +272,7 @@ ACP 建连：{ChatEndpoint}/v1/agents/acp
 
 两个细节：
 
-- **Host 模式寻址** —— `agentId` 编码在 `ChatEndpoint` 的子域里，URL 路径固定为 `/v1/agents/acp`。**不要自己拼域名**（多地域 / 私有化由服务端配置决定）
+- **Host 模式寻址** —— `agentId` 编码在接入点地址的子域里，URL 路径固定为 `/v1/agents/acp`。**不要自己拼域名**（多地域 / 私有化由服务端配置决定）
 - **`sessionId` 走请求头** —— OneID token 是用户级凭证，claims 里没有 sessionId
 
 ### Manifest
@@ -277,18 +282,29 @@ const manifest = new ManifestBuilder()
     .systemPrompt('你是日志分析专家')
     .skills(['sk-log-parse'])          // 引用已有 skill，可多次调用累加
     .experts(['ex-ops'])
-    .mcpServer({ name: 'fs', command: 'npx', args: ['-y', '@mcp/fs'] })
-    .mcpServer({ name: 'remote', url: 'https://mcp.example.com' })
     .secret('API_KEY', '${source.api_key}')
     .envVar('TZ', 'Asia/Shanghai')
-    .a2aSkills([{ id: 'sk-1', name: '日志分析' }])
-    .set('future_field', {})            // 逃生舱：写入 SDK 未建模的字段
+    .set('welcome_message', '你好')     // → metadata.welcome_message
     .build();                            // → JSON 字符串
 ```
 
 `systemPrompt` 与 `skills` 至少要有一个，否则 `build()` 抛 `ValidationError`。
 
-Manifest 在协议层是 **JSON 字符串**（架构决策：避免每次 schema 演进都要重新登记云 API）。读取时需自行 `JSON.parse`。
+有两类配置**不由 builder 承载**，写在 manifest 里会与服务端写入重复：
+
+- **MCP** —— 走 `agents.create({ connectorIds })` 或 `version.update({ connectorIds })`，
+  服务端把每个连接器物化成一条 `mcp_servers` 网关条目。
+  ⚠️ 改绑定前要先用 `stripGatewayMcpServers()` 把回读到的网关条目摘掉，
+  否则**解绑不生效**（服务端 upsert 不 prune）
+- **A2A Inbound 技能** —— 走 `agent.a2a.enable({ skills })`，服务端在处理该 Action 时
+  回写 manifest 的 `a2a.skills`
+
+`set(key, value)` 写入 **`metadata.<key>`** 而非顶层 —— 顶层字段是封闭白名单，
+未识别的顶层 key **不报错但会被服务端静默丢弃**（表现为「设置了但没生效」），
+`metadata` 是唯一的自由扩展出口。
+`set('version', ...)` 被拒绝（schema 版本由 builder 固定）。
+
+Manifest 在协议层是 **JSON 字符串**。读取时需自行 `JSON.parse`。
 
 ### A2A Inbound（对外提供能力）
 
@@ -299,22 +315,28 @@ await agent.a2a.enable({ skills? });
 await agent.a2a.disable();
 ```
 
-`A2AEnabled` 与 `A2AStatus` **不同源**，必须分开看：前者是你在 default 版本里的声明，后者是 registry 里 card 的真实状态。"开关已开但未发布 prod"时 `A2AEnabled=true` 而 `A2AStatus='NONE'` —— 此时对外调不通。
+`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是 registry 里 card 的真实状态。注册由开关**直接触发**，不需要发布版本 —— `enable()` 后一次调用即 `REGISTERED`，`disable()` 后转为 `DISABLED`（区别于从未开启的 `NONE`）。
+
+`A2AEndpoint` 一旦分配就长期保留，停用后仍回显 —— **判断能否对外调用看 `A2AStatus`，别看 endpoint 是否非空**。
 
 ### A2A Outbound（调用外部 Agent）
 
 ```ts
-// 租户级：发现可绑定的外部 Agent
+// 租户级：发现可绑定的外部 Agent（固定查未绑定的，自动排除自身）
 // agentId 是必填位置参数：绑定状态的归属主体
 const available = await client.externalAgents.listAvailable(agentId, { offset?, limit? });
 const a2aAgentId = available.items[0].A2AAgentId;
 
-// Agent 级：绑定
+// Agent 级：绑定 + 查已绑定的
 const { bindingId } = await agent.externalAgents.bind(a2aAgentId);
-await agent.externalAgents.list();
+await agent.externalAgents.list();          // 默认只返回已绑定项
 await agent.externalAgents.get(a2aAgentId);
 await agent.externalAgents.unbind(bindingId);
 ```
+
+两个查询方法同源（都走 `DescribeExternalAgentList`），但**层级与默认 filter 相反**：
+租户级 `listAvailable()` 固定查未绑定的，Agent 级 `list()` 默认查已绑定的。
+`client` 上没有 `list()`，`agent` 上没有 `listAvailable()`。
 
 ### 内置模型
 
@@ -326,27 +348,53 @@ const model = items.find(m => m.Status === 'ENABLED')?.ModelId;
 控制面**不校验** `model` 合法性（接受任意字符串），填错只在数据面 prompt 时才暴露，
 所以别盲填模型名。`SupportsImages` 仅表示服务端声明支持，选型需实测校验回复内容。
 
-### 沙箱模板
+### 目录资源（连接器 / 技能 / 专家）
+
+三类资源的**配置入口不统一**，这是最容易配错的地方：
+
+| 资源 | 查询 | 配置入口 | 最终落点 |
+|---|---|---|---|
+| 连接器（MCP） | `client.connectors.list()` | `connectorIds`（Action 入参） | 服务端物化成 manifest 的 `mcp_servers` |
+| 技能 | `client.skills.list()` | `ManifestBuilder.skills()` | manifest 的 `skills` |
+| 专家 | `client.experts.list()` | `ManifestBuilder.experts()` | manifest 的 `experts` |
+
+技能与专家进 manifest，连接器**不进** —— 只把 ID 交给服务端，由它查网关地址后物化。
 
 ```ts
-const tpl = await client.sandboxTemplates.create({
-    displayName: '生产 VPC 沙箱',
-    networkMode: 'VPC',          // 或 'PUBLIC'（默认）
-    vpcId, subnetIds, securityGroupIds,   // 仅 VPC 模式，最多 1 子网 / 3 安全组
+// 1. 查
+const skills = await client.skills.list('BUILTIN', { limit: 50 });
+const experts = await client.experts.list('BUILTIN');
+const connectors = await client.connectors.listActive();
+
+// 2. 配（三者可同时传，服务端各步操作的 manifest 字段互不相交）
+const agent = await client.agents.create({
+    agentName: '运维助手',
+    manifest: new ManifestBuilder()
+        .systemPrompt('你是运维专家')
+        .skills(skills.items.map(s => ({ type: 'builtin', id: s.SkillId })))
+        .experts(experts.items.map(e => ({ type: 'builtin', id: e.ExpertId })))
+        .build(),
+    connectorIds: connectors.items.map(c => c.ConnectorId),  // 独立入参
 });
-await client.sandboxTemplates.list({ status: 'ACTIVE', networkMode? });
-await client.sandboxTemplates.delete(templateId);   // → { referencedVersionCount }
 ```
 
-只有增 / 查列表 / 删：AGS 不提供 Update，模板不可变，改配置需删除重建；列表项即完整详情，故无单查。
+`source` 入参是**数据通路判别而非筛选条件**，必填。注意专家侧只认
+`BUILTIN` / `CUSTOM`，**没有 `AUTHORIZED`**（与技能不同），传了会被服务端拒。
 
-`create()` 是**异步两阶段**：只保证「AGS 已受理」，返回 `Status: 'CREATING'`（不会是 `ACTIVE`），
-由服务端后台轮询收敛。AGS 受理失败时**不抛异常**，而是返回 `Status: 'FAILED'` 的记录，
-需要区分时检查返回值的 `Status`。
+**改绑定前必须先摘网关条目**，否则解绑永远不生效：
 
-模板只能在**版本级**绑定（`versions.create` / `createFromSource` / `version.update` 的
-`sandboxTemplateId`），`agents.create()` 不支持。VPC 模板还要
-`RouteStatus === 'ACTIVE' && RouteEffective === true` 才真正可绑定。
+```ts
+const { manifest, stripped } = stripGatewayMcpServers(String(v.snapshot.Manifest));
+manifest.system_prompt = '改点东西';
+await v.update({ manifest, connectorIds: ['conn-1'] });  // stripped = 原先绑了哪些
+```
+
+服务端对 `mcp_servers` 按条目名 **upsert 且不 prune** —— 「读回 → 改 → 原样回传」
+这条最自然的路子会让旧条目永远残留。只想知道当前绑了哪些用 `boundConnectorSlugs()`。
+
+⚠️ 服务端**不校验** skill / expert ID 的存在性（`builtin` / `custom` 不查库，
+`authorized` 查不到也只 Warn）。填了不存在的 ID 依然创建成功，但该能力运行期静默缺失，
+只能在对话时发现 —— ID 建议直接取自 `list()` 的返回，不要手写。
 
 ---
 
@@ -359,7 +407,7 @@ try {
     await version.update({ model });
 } catch (err) {
     if (err instanceof ConflictError) {
-        // 服务端拒绝：如修改已冻结的 prod 版本
+        // 服务端拒绝：如修改已冻结的版本
     } else if (err instanceof NotFoundError) {
         // 资源不存在
     }
@@ -370,47 +418,35 @@ try {
 
 | 错误类 | HTTP | 云 API Code |
 |---|---|---|
-| `InvalidRequestError` | 400 | `InvalidParameter.*` / `MissingParameter` |
-| `AuthError` | 401 | `AuthFailure.*` |
-| `PermissionDeniedError` | 403 | `UnauthorizedOperation` / `AuthFailure.UnauthorizedOperation` |
+| `InvalidRequestError` | 400 | `InvalidParameter.*` / `InvalidParameterValue.*` / `MissingParameter` / `InvalidAction` |
+| `AuthError` | 401 | `AuthFailure.*`（下面两个除外） |
+| `PermissionDeniedError` | 403 | `UnauthorizedOperation.*` / `AuthFailure.UnauthorizedOperation` / `AuthFailure.EntitlementRequired` |
 | `NotFoundError` | 404 | `ResourceNotFound.*` |
 | `ConflictError` | 409 | `FailedOperation.*` |
-| `RateLimitError` | 429 | `LimitExceeded` / `RequestLimitExceeded` |
-| `ServerError` | 500 | `InternalError` |
-| `ServiceUnavailableError` | 503 | `ResourceUnavailable` / `ResourceInsufficient` |
+| `RateLimitError` | 429 | `LimitExceeded.*` / `RequestLimitExceeded` |
+| `ServerError` | 500 | `InternalError.*`，以及未列出的其余错误码 |
+| `ServiceUnavailableError` | 503 | `ResourceUnavailable.*` / `ResourceInsufficient.*` |
 | `NetworkError` | — | 无 code（请求可能未到达服务端） |
 | `TimeoutError` | — | 客户端超时 |
+| `ValidationError` | — | 本地校验失败，未发请求 |
+| `AcpNetworkError` | — | ACP 建连失败或长连接中断 |
+| `AcpProtocolError` | — | ACP 报文不合规、响应形状异常 |
 
-全部继承自 `CapiError`，携带 `capiCode` / `type` / `requestId` / `retryable`。
+前 9 个继承自 `CapiError`，携带 `capiCode` / `type` / `requestId` / `retryable`。
+`TimeoutError` / `ValidationError` / `AcpNetworkError` / `AcpProtocolError` 直接继承
+`CloudAgentError`，**没有** `capiCode` 与 `retryable`，`instanceof CapiError` 捕不到它们。
 
 **`NetworkError` 与 `TimeoutError` 要特别对待** —— 它们意味着**无法判断服务端是否已执行**。重试非幂等接口前先调对应 `Describe*` 确认状态。
 
 ---
 
-## 已知问题
+## 注意事项
 
-以下是**服务端契约缺陷**，SDK 按设计原则不做兜底（客户端各自兜底会漏，且让同一份数据在多处呈现不同形状）。已登记待服务端修复：
+以下是使用中容易踩的行为细节，SDK 对这些不做兜底，按下面的方式处理：
 
-### 沙箱模板的时间零值不是 `undefined`
+### A2A skills 要从 Manifest 读
 
-Agent / Version / Session 域的时间字段是 RFC3339 字符串 + `omitempty`，无值即字段缺省，
-判空用 `if (!t)` 即可。**沙箱模板域例外** —— 它的 `CreatedTime` / `ModifiedTime` 由 Go
-`time.Time` 序列化且不带 `omitempty`，而 Go 的 `omitempty` 对 struct 不生效，零值会
-输出成看似合法的 `'0001-01-01T00:00:00Z'`：
-
-```ts
-// ⚠️ 这两种写法都拦不住
-const t1 = tpl.CreatedTime ?? '';        // '0001-01-01T00:00:00Z' 不是 null
-if (!tpl.CreatedTime) { /* ... */ }      // 非空字符串，判断为 false
-
-// ✅ 检查前缀
-const valid = tpl.CreatedTime && !tpl.CreatedTime.startsWith('0001-01-01')
-    ? tpl.CreatedTime : undefined;
-```
-
-### A2A skills 读不回来
-
-`agent.a2a.get()` **不返回 skills** —— 服务端 `AgentInfo` 出参受白名单限制，且缺独立的读接口。当前只能绕道：
+`agent.a2a.get()` 的返回**不含 skills**，读技能清单需要绕道版本快照：
 
 ```ts
 const v = await agent.versions.get(defaultVersionId);
@@ -419,12 +455,11 @@ const skills = JSON.parse(v.snapshot.Manifest!)?.a2a?.skills;
 
 ### 外部 A2A 凭证无法轮换
 
-服务端缺 `ModifyExternalAgentCredential`，只能"注销 + 重注册"，而**注销会连带删除所有绑定关系**。生产环境请谨慎。
+外部 Agent 的凭证暂不支持修改，只能"注销 + 重注册"，而**注销会连带删除所有绑定关系**。生产环境请谨慎。
 
 ### `ActiveSessionCount` 缺省不等于 0
 
-服务端带 `omitempty` 且用指针区分「未统计」与「统计为 0」，且只有 `DescribeAgent`
-读路径填充。字段缺省时应回退占位展示，不能当 0。
+`ActiveSessionCount` 字段缺省表示「未统计」，与「统计为 0」不同——字段缺省时应回退占位展示，不能当 0。
 
 ---
 

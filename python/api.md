@@ -3,7 +3,7 @@
 包名：`managed-agent-sdk`　模块：`managed_agent_sdk`
 运行环境：**Python 3.10+**
 
-控制面走腾讯云 API，数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
+控制面走腾讯云 API，数据面走 ACP 协议。
 **API 与 Node 版 `@tencent-ai/managed-agent-sdk` 一一对应**（命名按 Python 惯例转 snake_case）。
 
 ---
@@ -20,7 +20,7 @@
 - [8. 对话（数据面）](#8-对话数据面)
 - [9. A2A Inbound](#9-a2a-inbound)
 - [10. A2A Outbound](#10-a2a-outbound)
-- [11. 沙箱模板](#11-沙箱模板clientsandbox_templates)
+- [11. 目录资源查询（连接器 / 技能 / 专家）](#11-目录资源查询连接器--技能--专家)
 - [12. ManifestBuilder](#12-manifestbuilder)
 - [13. 错误处理](#13-错误处理)
 - [14. 类型索引](#14-类型索引)
@@ -53,9 +53,8 @@ async def main():
             manifest=ManifestBuilder().system_prompt("你是日志分析专家").build(),
         ))
 
-        # version_type 必填；manifest 服务端必填（空值被 SDK 本地拦截）
+        # manifest 服务端必填，空值抛 ValidationError
         version = await agent.versions.create(CreateVersionOpts(
-            version_type="test",
             manifest=ManifestBuilder().system_prompt("你是日志分析专家").build(),
         ))
         session = await agent.sessions.create(
@@ -105,12 +104,6 @@ await client.agents.create(CreateAgentOpts(agent_name="x", model=model_id))
 
 所有时间字段都是 RFC3339 字符串。Agent / Version / Session / 消息域**无值时字段缺省**，用 `.get()` 判空即可。
 
-> ⚠️ 沙箱模板域例外 —— 它的 `CreatedTime` / `ModifiedTime` 由 Go `time.Time` 序列化且不带 `omitempty`，零值会输出看似合法的 `'0001-01-01T00:00:00Z'`，判空要检查前缀：
-> ```python
-> t = tpl.get("CreatedTime")
-> valid = t if t and not t.startswith("0001-01-01") else None
-> ```
-
 ### 分页
 
 列表方法统一用 `PageOpts(offset=..., limit=...)`，返回 `Page`：
@@ -123,9 +116,11 @@ len(page)              # 当页条数
 for a in page: ...     # 可直接迭代
 ```
 
-`limit` 默认 20、上限 **200**（服务端各域 `def.MaxLimit`）。例外：
-`session.messages()` 走 Tracing 域，上限是 **100**（底层 lamp-core 单次返回上限，
-服务端对超限直接返回 `InvalidParameter` 而非截断）。
+`limit` 默认 20，**全部列表方法统一上限 100**（导出常量 `MAX_PAGE_LIMIT`）。
+超限抛 `ValidationError`，不发请求。
+
+各域服务端上限并不一致（一部分是 200，builtin 与 Tracing 域是 100），SDK 对外
+收敛到最小的那个 —— 调用方不必记住哪个域是多少，同一个翻页步长在所有列表方法上通用。
 
 ### 排序
 
@@ -144,7 +139,7 @@ await client.sessions.list(SessionListOpts(sort_by="LAST_ACTIVE_AT"))
 >
 > | 接口 | 取值 | 来源 |
 > |------|------|------|
-> | `DescribeAgentList` | `created_at` / `updated_at` | 直传存储层列白名单（小写下划线） |
+> | `DescribeAgentList` | `created_at` / `updated_at` | 仅支持这两个取值（小写下划线） |
 > | `DescribeAgentSessionList` | `CREATED_AT` / `UPDATED_AT` / `LAST_ACTIVE_AT` | CAPI 大写枚举 |
 >
 > 写错形态服务端**静默回落默认排序**，不报错。
@@ -174,7 +169,9 @@ await client.agents.list(
 > 走 SQL 的过滤（如 `DescribeAgentList` 的 `AgentName`）匹配方式由服务端固定，
 > 传了也不生效。
 
-> ⚠️ `name` 拼错时服务端**静默返回空列表**而非报错。查不到数据先核对 filter 名。
+> ⚠️ filter 名写错时的行为**分域而不同**：内存过滤的接口（如内置模型）返回空列表；
+> SQL 下推的接口（`DescribeAgentList` / `DescribeAgentSessionList`）会**忽略**该 filter
+> 并返回全量；`DescribeExternalAgentList` 则直接抛错。查不到数据或结果异常偏多时先核对 filter 名。
 
 ### 逐请求选项
 
@@ -189,7 +186,7 @@ await client.agents.list(
 
 请求失败**直接抛异常**。因为 `create` 类接口非幂等且无 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并**产生真实费用**。
 
-异常上的 `retryable` 仅作信息提示，SDK 不据此行动。
+异常上的 `retryable` 仅作信息提示。
 
 例外是 **ACP 断线自动重连**（断点续传，**不重放 prompt**）—— 那是连接层恢复，与请求重试无关。
 
@@ -203,17 +200,43 @@ await client.agents.list(
 |----|------|--------|------|
 | 命名 | `camelCase` | `snake_case` | Python 惯例 |
 | 入参传递 | 对象字面量 | `dataclass` | Python 无对象字面量类型推导 |
+| 关闭客户端 | `close()` | **`aclose()`** | Python 异步生态惯例（同 `httpx.AsyncClient`） |
+| **数据面出参** | plain object，`res.stopReason` | **pydantic 模型，`res.stop_reason`** | 上游 `agent-client-protocol` 给的类型 |
 | 取消对话 | `AbortSignal` | `asyncio.Event` | Python 异步取消惯例 |
 | 日志方法 | `logger.warn` | `logger.warning` | 兼容标准库 `logging.Logger` |
 | 依赖的官方 SDK | `tencentcloud-sdk-nodejs-common` | `tencentcloud-sdk-python-common` | 两端都用官方 SDK 承担签名与信封拆解 |
-| 阻塞模型 | 原生异步 | 官方 SDK 同步，SDK 内部用 `asyncio.to_thread` 桥接 | 不阻塞事件循环 |
-| `manifest` 读取 | `JSON.parse(...)` | `version.manifest_dict()` | 提供便利方法，省一次手写 `json.loads` |
+| 阻塞模型 | 原生异步 | 官方 SDK 同步，内部用 `asyncio.to_thread` 桥接 | 不阻塞事件循环 |
+| `manifest` 读取 | `JSON.parse(...)` | `version.manifest_dict()` | 提供便利方法，免去手写 `json.loads` |
+
+⚠️ **控制面与数据面的取值方式相反**，这是最容易踩的一处：
+
+```python
+# 控制面：TypedDict + PascalCase → 下标取值
+info = await agent.a2a.get()
+info["A2AEnabled"]
+
+# 数据面：pydantic 模型 + snake_case → 属性取值
+res = await session.prompt("hi")
+res.stop_reason          # ✅
+res["stopReason"]        # ❌ TypeError
+res.get("stopReason")    # ❌ AttributeError
+```
+
+分界线是**控制面（云 API）vs 数据面（ACP）**：前者由本 SDK 定义、遵循「原样透传服务端字段」；
+后者的类型来自上游 `agent-client-protocol` 包，本 SDK 不改造它。`session.messages()` 属于
+**控制面**（走 `DescribeMessageEventList`），所以仍是 `TypedDict` —— 取 token 用量写
+`event["Message"]["TokenUsage"]`。
 
 签名、`{"Response": {...}}` 信封拆解、`Response.Error` → 异常均由官方 SDK 承担，两端一致。
 
-Python 侧额外做了一层 ACP 上游模型兼容（`acp/compat.py`）：上游用 pydantic 严格校验，
-而服务端 `usage` 不返回协议声明为必填的 `totalTokens` —— TypeScript 无运行时校验故不受影响，
-Python 会硬失败。补丁**只放宽已实测确认缺失的字段**，其余仍受校验。服务端补齐后可移除。
+Python 侧额外做了一层 ACP 上游兼容（`acp/compat.py`），两件事：
+
+1. **放宽必填字段** —— 上游用 pydantic 严格校验，而服务端 `usage` 不返回协议声明为必填的
+   `totalTokens`。TypeScript 无运行时校验故不受影响，Python 会硬失败。补丁**只放宽已确认缺失的字段**，其余仍受校验。服务端补齐后可移除。
+2. **过滤通知噪音** —— 服务端下发的 `session_end` / `session_end_turn` 不在上游联合类型里，
+   上游会对每条打一行 ERROR。**两侧都收不到这两个通知**（Node 的 acp 0.25.1 schema 同样
+   不含 `session_end`），不影响功能，Node 侧也做了同样的日志过滤。真实错误（含你自己
+   listener 抛的异常）一律保留。
 
 ---
 
@@ -233,39 +256,21 @@ Python 会硬失败。补丁**只放宽已实测确认缺失的字段**，其余
 | `language` | `"zh-CN" \| "en-US"` | `"zh-CN"` | 服务端错误信息语言 |
 | `proxy` | `str \| None` | — | HTTP 代理 |
 | `logger` | `Logger \| None` | — | 兼容 `logging.Logger` |
-| `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"` | `"off"` | `debug` 输出已脱敏的请求参数 |
+| `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"\|None` | `"off"` | `debug` 输出已脱敏的请求参数；`None` 等价 `"off"` |
 
-`Credentials(secret_id=..., secret_key=...)`。缺少凭证时构造即抛 `AuthError`。
+`Credentials(secret_id=..., secret_key=...)`。缺少凭证时构造即抛 `AuthError`；
+`log_level` 传上表以外的值抛 `ValidationError`（错误信息会列出合法取值）。
 
 ### 属性与方法
 
 | 成员 | 类型 | 说明 |
 |------|------|------|
 | `region` | `str` | 当前地域 |
-| `capi` | `CapiClient` | 底层客户端，**逃生舱** |
 | `agents` | — | Agent 管理，见 §5 |
 | `sessions` | — | 跨 Agent 会话查询，见 §7.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
 | `external_agents` | `ExternalAgentRegistry` | 外部 Agent 注销与发现，见 §10.1 |
-| `sandbox_templates` | `SandboxTemplateRegistry` | 沙箱模板管理，见 §11 |
 | `aclose()` | `async` | 关闭连接池 |
-
-### `client.capi.call(action, params=None, opts=None)`
-
-调用 SDK 未封装的接口。
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `action` | `str` | 接口名 |
-| `params` | `dict \| None` | 业务参数，PascalCase。`None` 值会被递归剔除 |
-| `opts` | `RequestOpts \| None` | |
-
-**出参**：`dict[str, Any]`（已拆 `Response` 信封，含 `RequestId`）。
-
-```python
-raw = await client.capi.call("SomeAction", {"AgentId": "agent-xxx"})
-print(raw["RequestId"])
-```
 
 ---
 
@@ -320,6 +325,7 @@ agent = await client.agents.create(CreateAgentOpts(
 | `Tags` / `Clients` | `list[str]` | 标签 / 适用客户端 |
 | `Status` | `str` | **仅 `ENABLED` 可用**（大写枚举） |
 | `AgentCount` | `int` | 本企业内绑定该模型的 Agent 数 |
+| `ServiceEndpoint` | `str` | 模型服务接入点 |
 | `DescriptionZh` / `DescriptionEn` | `str` | 描述 |
 
 内置模型数量很少（平台级），一页即可取完，故只提供 `list()`。
@@ -334,12 +340,12 @@ agent = await client.agents.create(CreateAgentOpts(
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `agent_name` | `str` | ✅ | 长度 2~32 字符（中文按 1 计） |
+| `agent_name` | `str` | ✅ | 长度 2~50 字符（中文按 1 计） |
 | `model` | `str \| None` | | 模型标识。**控制面不校验合法性**，建议取 `client.models.list()` 的 `ModelId`，见 §4.0 |
 | `manifest` | `dict \| str \| None` | | dict 会自动序列化 |
 | `description` | `str \| None` | | |
 | `avatar_url` | `str \| None` | | |
-| `connector_ids` | `list[str] \| None` | | 绑定的连接器 ID。服务端把每个连接器物化成一条 `mcp_servers` 网关条目写进 `default` 版本的 manifest，因此 `manifest` 里**不应**自带这些条目。空列表与省略等价 |
+| `connector_ids` | `list[str] \| None` | | 绑定的连接器 ID。服务端据此在 `default` 版本的 manifest 里写入 `mcp_servers` 条目，因此 `manifest` 里**不应**自带这些条目。⚠️ **必须同时提供非空 `manifest`** —— 为空时服务端会静默丢弃连接器且仍返回成功，故 SDK 要求两者同传，否则抛 `ValidationError`。空列表与省略等价 |
 | `account_id` | `str \| None` | | 绑定的 OneID 企业账号 ID。**创建时确定、之后不可变**（服务端无换绑接口）；必须是当前 Uin 在企业授权表中已授权的租户 |
 
 **出参**：`Agent`
@@ -347,11 +353,6 @@ agent = await client.agents.create(CreateAgentOpts(
 服务端会自动创建唯一的 `default` 版本承载 manifest。
 
 > ⚠️ 非幂等：重复调用会创建多个同名 Agent。
-
-> ⚠️ **沙箱模板只能在版本级绑定**。服务端 `CreateAgent` 虽然接收
-> `SandboxTemplateId`，但建号链路不消费它（`default` 版本的模板恒为空），
-> 所以 SDK 不暴露该入参，避免「以为绑上了实际没有」。改 `default` 版本或建
-> `test`/`prod` 版本时指定。
 
 ### `client.agents.get(agent_id, opts=None)`
 
@@ -370,7 +371,7 @@ agent = await client.agents.create(CreateAgentOpts(
 `SessionCount` / `Model` / `LatestVersionId` / `LatestVersionName`。其中最新版本
 摘要三项让列表场景无需对每个 Agent 再调 `get()`。
 
-手动翻页时用导出的 `MAX_PAGE_LIMIT`（200）收敛 `limit` —— 超过上限服务端会静默截断，与预期的翻页步长不一致会导致重复或漏读：
+手动翻页时用导出的 `MAX_PAGE_LIMIT`（100）作为步长 —— 这个值对所有列表方法都适用：
 
 ```python
 from managed_agent_sdk import MAX_PAGE_LIMIT, PageOpts
@@ -385,7 +386,7 @@ while True:
         break
 ```
 
-两个例外域的上限是 **100** 且由 SDK 本地拦截（超限直接抛 `ValidationError`）：
+两个例外域的上限是 **100**（超限抛 `ValidationError`）：
 `session.messages()`（Tracing 域）与 `models.list()`（builtin 域，服务端会静默
 截断到 100，按原步长翻页会漏读）。
 
@@ -418,7 +419,7 @@ while True:
 
 **入参**：`routing: list[RoutingItem]`，`RoutingItem` 是 `{"VersionId": str, "Weight": float}`
 
-SDK 本地前置校验（与服务端规则一致）：
+校验规则（不满足时抛 `ValidationError`，不发请求）：
 
 - `VersionId` 必填且不可重复
 - `0 < Weight <= 1`
@@ -449,20 +450,15 @@ await agent.update_routing([
 
 ## 6. 版本管理
 
-### 三态模型
+### 版本模型
 
-出参的 `VersionType` 为**大写枚举**（`DEFAULT` / `TEST` / `PROD`，CAPI 规范 1.2.2）：
+创建 Agent 时服务端自动生成一个初始版本，之后可以用 `versions.create()` /
+`create_from_source()` 追加新版本。版本承载配置快照（`model` / `manifest`），
+互不影响。
 
-| 出参值 | 产生方式 | 可编辑 | 可废弃 |
-|------|---------|--------|--------|
-| `DEFAULT` | 创建 Agent 时自动生成，唯一 | ✅ | ❌ |
-| `TEST` | `versions.create(version_type="test")` | ✅ | ✅ |
-| `PROD` | `versions.create(version_type="prod")` | ❌ 冻结 | ✅ |
+已发布的版本是**冻结**的：调 `update()` 抛 `ValidationError`。初始版本不可废弃（服务端拒绝）。
 
-> 入参 `version_type` 用小写（`"test" / "prod"`），SDK 转为 `IsTest` 下发；
-> 读回来的 `VersionType` 是大写枚举。过滤版本列表时 `Filter` 值也用大写（`TEST`/`PROD`）。
-
-> ⚠️ **创建 prod 版本不等于对外生效** —— 还要调 `agent.update_routing()` 切流。
+创建版本不等于对外生效，要再调 `agent.update_routing()` 切流量。
 
 ### `agent.versions.create(opts)`
 
@@ -470,38 +466,46 @@ await agent.update_routing([
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `version_type` | `"test" \| "prod"` | ✅ | 必须显式指定 |
 | `model` | `str \| None` | | 同 §4.0，建议取 `client.models.list()` 的 `ModelId` |
-| `manifest` | `dict \| str \| None` | ✅ | **服务端必填**（空串即 `InvalidParameterManifestRequired`），SDK 本地拦截空值 |
+| `manifest` | `dict \| str \| None` | ✅ | **服务端必填**，空值抛 `ValidationError` |
 | `description` | `str \| None` | | |
-| `sandbox_template_id` | `str \| None` | | 沙箱模板 ID（`tpl-xxx`），见 §11 |
 
 **出参**：`Version`
 
-> `version_type` 强制必填是刻意设计：服务端入参是 `IsTest: bool`，漏传即**静默发布 prod**。
 > `manifest` 服务端必填；要从源版本派生用 `create_from_source()`，那里 manifest 可选
-> （不传沿用源版本）。`versions.create()` 传空 manifest 被 SDK 本地 `ValidationError` 拦截。
+> （不传沿用源版本）。`versions.create()` 传空 manifest 抛 `ValidationError`。
+
+⚠️ **两个「不继承」要留意**：
+
+1. **没有 `connector_ids` 入参** —— 服务端 `CreateAgentVersion` 不接受连接器，
+   新版本一律是「无连接器」状态。要带连接器只能两步走：
+   ```python
+   v = await agent.versions.create(CreateVersionOpts(manifest=m))
+   await v.update(UpdateVersionOpts(manifest=m, connector_ids=["conn-1"]))
+   ```
+2. **manifest 是整体替换，不继承任何现有版本的内容** —— 传进去的就是全部。
+   想「基于现有版本改一点」请用 `create_from_source()`，它会连连接器一起沿用。
 
 ### `agent.versions.create_from_source(opts)`
+
+基于源版本创建新版本，未传的字段沿用源版本。
 
 **入参** `CreateVersionFromSourceOpts`：
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `source_version_id` | `str` | ✅ | 任意未废弃版本 |
-| `version_type` | `"test" \| "prod"` | ✅ | |
 | `model` / `manifest` / `description` | | | 覆盖源版本；未传则沿用。`model` 同 §4.0 取 `ModelId` |
-| `sandbox_template_id` | `str \| None` | | 覆盖源版本的沙箱模板；未传则沿用 |
 
 **出参**：`Version`
 
 ### `agent.versions.list(opts=None)`
 
-**入参**：`PageOpts`，支持 `Filter(name="VersionType", values=["PROD"])`（Filter 值为大写枚举）
-**出参**：`Page[VersionBrief]`
+**入参**：`PageOpts`，filters 透传服务端
+**出参**：`Page[AgentVersionItem]`
 
 `AgentVersionItem`（服务端集合字段名为 **`AgentVersionSet`**，非 `VersionSet`）：
-`VersionId` / `VersionName` / `VersionType` / `Model` / `SandboxTemplateId` / `Status`（`DRAFT` / `ENABLED` / `DISABLED`）/ `SessionCount` / `CreatedTime` / `ModifiedTime`
+`VersionId` / `VersionName` / `Model` / `Status`（`DRAFT` / `ENABLED` / `DISABLED`）/ `SessionCount` / `CreatedTime` / `ModifiedTime`
 
 ### `agent.versions.get(version_id, opts=None)`
 
@@ -514,8 +518,7 @@ await agent.update_routing([
 | `version_id` | `str` | |
 | `agent_id` | `str` | |
 | `version_name` | `str` | 形如 `default` / `test-3` |
-| `version_type` | `str \| None` | |
-| `status` | `int \| None` | 见下表 |
+| `status` | `str \| None` | 大写枚举，见下表 |
 | `snapshot` | `VersionInfo` | |
 | `manifest_dict()` | `dict` | 解析 `Manifest` JSON 字符串 |
 
@@ -527,9 +530,6 @@ await agent.update_routing([
 | `"ENABLED"` | 已启用 |
 | `"DISABLED"` | 已停用 |
 
-> 历史上是 int（`0`/`1`/`2`），云 API 规范整改后已统一为**大写字符串枚举**
-> （CAPI 规范 1.2.2）。服务端出参不带 omitempty，恒回显。
-
 ### `version.update(opts)`
 
 **入参** `UpdateVersionOpts`：
@@ -539,8 +539,16 @@ await agent.update_routing([
 | `model` | `str \| None` | |
 | `manifest` | `dict \| str \| None` | |
 | `description` | `str \| None` | |
-| `sandbox_template_id` | `str \| None` | |
-| `connector_ids` | `list[str] \| None` | 绑定的连接器 ID。服务端物化成 `mcp_servers` 网关条目写进 manifest，故 `manifest` 里**不应**自带这些条目。空列表与省略等价 |
+| `connector_ids` | `list[str] \| None` | 绑定的连接器 ID。服务端据此写入 manifest 的 `mcp_servers`，故 `manifest` 里**不应**自带这些条目。空列表与省略等价 |
+
+⚠️ `connector_ids` 有两条容易踩的约束：
+
+1. **不能单独传** —— 服务端的「至少一个可更新字段」校验**不把它算进去**，只传它会
+   收到 `InvalidParameter.NoUpdatableField`。必须与 `manifest`（推荐）/ `model` /
+   `description` 之一同传，否则抛 `ValidationError`。
+2. **只增不删** —— 回传时服务端只新增/覆盖，**不会**删除「本次没
+   出现但 manifest 里还留着」的旧条目。所以**解绑连接器不能靠从列表里去掉**，
+   得同时传 `manifest` 且其中不再含该网关条目。
 
 **出参**：`VersionInfo`
 
@@ -548,11 +556,8 @@ await agent.update_routing([
 `InvalidParameter.NoUpdatableField`）—— `connector_ids` 计入可更新字段，
 只改连接器是合法诉求。
 
-`PROD` 版本已冻结 —— SDK 依据快照里的 `VersionType` **本地**抛
-`ValidationError`，不发请求；快照未带该字段时不拦，交由服务端裁决。
-
-> **`DeprecateAgentVersion` 已下线** —— 服务端在云 API 规范整改中删除了该接口，
-> 版本停用改为通过 `ModifyAgentVersion` 调整状态。
+已发布的版本已冻结 —— SDK 依据快照**本地**抛 `ValidationError`，不发请求；
+快照信息不足时不拦，交由服务端裁决。
 
 ### 读取 manifest
 
@@ -575,12 +580,12 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 
 #### `client.sessions.list(opts=None)`
 
-**入参**：`PageOpts`。服务端支持的 filter `name`：`SessionId` / `Status` / `AgentId` / `UserId`
-**出参**：`Page[SessionBrief]`
+**入参**：`PageOpts`。服务端支持的 filter `name`：`SessionId` / `Status` / `AgentId` / `UserId` / `StartTime` + `EndTime`（RFC3339 时间窗口，两项必须成对传入）
+**出参**：`Page[SessionItem]`
 
-`SessionBrief`：`SessionId` / `AgentId` / `AgentName` / `AgentVersion` / `Status` / `Creator` / `Source` / `CreatedTime`
+`SessionItem`：`SessionId` / `SessionName` / `AgentId` / `AgentName` / `VersionId` / `VersionName` / `Status` / `Creator` / `Source` / `CreatedTime` / `ModifiedTime`
 
-`Source` 取值：`cloud` / `channel` / `scheduledTask` / `a2a`
+`Source` 取值（大写枚举）：`CLOUD` / `CHANNEL` / `SCHEDULED_TASK` / `A2A`
 
 ### 7.2 本 Agent
 
@@ -591,11 +596,15 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 
 服务端出参为窄响应（`SessionId` / `EndpointSet`），SDK 会用已知的 `AgentId` / `version_id` 补齐快照。
 
-> ⚠️ **非幂等且产生真实费用** —— 每次调用都会拉起一个沙箱。网络超时后重试前，先用 `list()` 确认是否已创建成功。
+> ⚠️ **非幂等，且沙箱不会自动回收** —— 每次调用都拉起一个真实沙箱。网络超时后重试前，先用 `list()` 确认是否已创建成功。
+>
+> 服务端**没有**销毁 / 归档会话的接口，也**没有**空闲超时回收机制。`session.disconnect()`
+> 只断 ACP 连接，会话与沙箱仍在服务端存活。循环建会话会持续堆积资源 ——
+> 应当**复用同一会话**（配置变更用 `migrate()` 热更新，不必重建）。
 
 #### `agent.sessions.list(opts=None)`
 
-**出参**：`Page[SessionBrief]`，SDK 自动注入 `AgentId` filter。
+**出参**：`Page[SessionItem]`，自动收窄到本 Agent。
 
 ### 7.3 Session 属性
 
@@ -612,8 +621,8 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 
 **出参**：`SessionInfo` —— `SessionId` / `SessionName` / `Status` / `AgentId` / `AgentName` / `VersionId` / `VersionName` / `Creator` / `Source` / `EndpointSet` / `CreatedTime` / `ModifiedTime`
 
-> **`ChatEndpoint` 单字符串字段已被服务端移除**，改为 `EndpointSet` 数组
-> （元素含 `EndpointType` = `PUBLIC` / `PRIVATE` 与 `Url`）。
+> 取接入点地址用 `EndpointSet[0].Url`，**不要手工拼域名** —— Host 模式寻址
+> 由服务端下发（`agentId` 编码在接入点地址的子域里）。
 
 ### `session.messages(opts=None)`
 
@@ -624,10 +633,9 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 | 字段 | 类型 | 默认 | 说明 |
 |------|------|------|------|
 | `offset` | `int \| None` | `0` | |
-| `limit` | `int \| None` | `20` | **上限 100**（Tracing 域独有，比通用的 200 小），超出本地抛 `ValidationError` |
+| `limit` | `int \| None` | `20` | **上限 100**，超出本地抛 `ValidationError` |
 | `event_types` | `list[str]` | `[]` | 如 `["USER", "ASSISTANT"]` |
 
-SDK 自动附上 `AgentId`（服务端列为必填）。
 
 **出参**：`Page[MessageEvent]`
 
@@ -643,7 +651,7 @@ SDK 自动附上 `AgentId`（服务端列为必填）。
 
 `Message`：`Content`（已服务端脱敏，仍应按不可信文本渲染）/ `TokenUsage`（仅 `ASSISTANT`）
 
-`ToolCall`：`ToolCallId` / `ToolName` / `Status`（`PENDING`/`IN_PROGRESS`/`SUCCEEDED`/`FAILED`）/ `Input` / `Output`（JSON 字符串）/ `EndedAt` / `DurationMs`
+`ToolCall`：`ToolCallId` / `ToolName` / `Status`（`PENDING`/`IN_PROGRESS`/`SUCCEEDED`/`FAILED`）/ `Input` / `Output`（JSON 字符串）/ `StartedAt` / `EndedAt` / `DurationMs`
 
 `TokenUsage`：`InputTokens` / `OutputTokens` / `TotalTokens` / `Scope`（`TURN` = 整轮口径，**不可归因到单个工具调用**）
 
@@ -670,42 +678,36 @@ for e in page.items:
 
 > `FAILED` 也允许迁移 —— 配置写错导致启动失败时，改完可直接救回原会话。
 
+⚠️ **迁移不重建沙箱内已加载的 MCP 连接** —— 把会话从「带连接器」的版本迁到
+一个 `mcp_servers` 为空的版本后，原连接器的凭据错误**依旧出现**，尽管
+`DescribeAgentSession` 已回显新的 `VersionId`。
+
+所以 `migrate()` 能热更新的是 `model` / `system_prompt` 这类**纯配置**；
+**增删连接器必须新建会话**才生效。
+
 ---
 
 ## 8. 对话（数据面）
 
-### 凭证与寻址（SDK 内部处理）
+数据面走 ACP 协议。建连、换票、重连、断点续传都由 SDK 处理，调用方只需 `connect()` → `prompt()`。
 
-```
-创建会话（云 API）→ {SessionId, EndpointSet: [{EndpointType, Url}]}
-                          │
-取用户级 access token（云 API，跨会话复用）
-                          │
-                          ▼
-       ACP 建连：{EndpointSet[0].Url}/v1/agents/acp
-       Authorization: Bearer <token>
-       X-Auth-Method: oneid
-       X-Agent-Session-Id: <sessionId>
-```
-
-三个协议约束：
-
-1. **Host 模式寻址** —— `agentId` 编码在接入点 `Url` 的域名子域里，路径固定为 `/v1/agents/acp`。客户端**不得自行拼接域名**
-2. **`session_id` 走 `X-Agent-Session-Id` 头** —— token 是用户级的，claims 里没有 sessionId
-3. **断线自动重连**（断点续传，不重放 prompt）
-
-Token 由 SDK 缓存、到期前 5 分钟主动刷新、并发换票合并为一次请求。
+一条约束：**接入点地址不得自行拼接** —— 用 `session.snapshot["EndpointSet"]` 里服务端下发的
+`Url`（多地域与私有化部署由服务端决定）。快照里 `EndpointSet` 为空时 `connect()` 抛
+`ValidationError`。
 
 ### `session.connect(opts=None)`
 
 **幂等** —— 已连接时直接返回。`prompt` 会自动确保连接就绪，一般无需手工调用；显式调用适合「先建连再订阅」。
 
-**入参**：`RuntimeConnectOptions`（复用 ACP 层）
+**入参**：`ConnectOpts`（复用 ACP 层）
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `headers` | — | 追加请求头 |
-| `last_event_id` | — | 断线续传起点，SDK 自动维护 |
+| `acp_token` | — | 显式指定 ACP token（缺省走 OneID 换票） |
+| `auto_refresh_token` | `True` | token 临期自动刷新 |
+| `initialize` | `True` | 建连后立即发送协议初始化 |
+| `last_event_id` | — | 断线续传起点，通常无需手工传 |
 | `reconnect_backoff_ms` | `300` | 重连初始退避 |
 | `reconnect_max_backoff_ms` | `30000` | 重连最大退避 |
 | `reconnect_max_attempts` | `inf` | 最大重连次数 |
@@ -745,31 +747,28 @@ print("".join(text), res.stop_reason)
 
 ### 多模态输入
 
-`input` 传 block 列表即可在一轮对话里混合文本与图片。block 是 ACP 协议原生的判别联合，可以传 `dict`，也可以传 `acp.schema` 里的 Pydantic 模型：
+`input` 传 block 列表即可在一轮对话里混合文本、图片与文件引用。block 是 ACP 协议原生的判别联合，可以传 `dict`，也可以传 `acp.schema` 里的 Pydantic 模型：
 
-| 子类 | 关键字段 |
-|------|---------|
-| `text` | `text: str` |
-| `image` | `data: str`（base64，**不带 `data:` 前缀**）、`mime_type: str`、`uri: str \| None` |
-| `audio` | `data: str`（base64）、`mime_type: str` |
-| `resource_link` | `uri: str`、`name: str`、`mime_type` / `size` / `title` 可选 |
-| `resource` | `uri: str`、`resource`（含内容本体） |
+| 子类 | 关键字段 | 服务端支持 |
+|------|---------|------|
+| `text` | `text: str` | ✅ |
+| `image` | `data: str`（base64，**不带 `data:` 前缀**）、`mime_type: str`、`uri: str \| None` | ✅ |
+| `resource_link` | `uri: str`、`name: str`、`mime_type` / `size` / `title` 可选 | ✅ 仅公网 http(s) URL |
+| `resource` | `uri: str`、`resource`（含内容本体） | ❌ 内容被静默丢弃 |
+| `audio` | `data: str`（base64）、`mime_type: str` | ❌ 被丢弃 |
 
-图片识别示例：
+> 传裸 `dict` 时 `mime_type` 与 `mimeType` **两种 key 都可用**
+> —— 官方 `acp` 包的 Pydantic 模型字段名是 `mime_type`、别名是 `mimeType`，两者都接受。
 
-```python
-res = await session.prompt(
-    [
-        {"type": "text", "text": "这张图片是什么颜色？请只回答颜色名。"},
-        {"type": "image", "data": png_base64, "mime_type": "image/png"},
-    ],
-    PromptOpts(on_chunk=on_chunk),
-)
-```
-
-传 Pydantic 模型等价（`acp.schema` 开了 `populate_by_name`，`mime_type` 与 `mimeType` 都接受）：
+发图片：
 
 ```python
+res = await session.prompt([
+    {"type": "text", "text": "这张图片是什么颜色？"},
+    {"type": "image", "data": png_base64, "mime_type": "image/png"},
+])
+
+# 传 Pydantic 模型等价
 from acp.schema import ImageContentBlock, TextContentBlock
 
 res = await session.prompt([
@@ -778,22 +777,38 @@ res = await session.prompt([
 ])
 ```
 
-三个必须知道的约束：
+发文件（md / json / txt 等）有两种方式：
 
-**① 模型要挑真正会读图的。** `BuiltinModel["SupportsImages"]` 只是服务端的声明，不代表模型真的读得到图片。2026-09 在测试环境对同一张纯红图逐个实测：
+```python
+# ① 小文件：内容内联进 text
+content = Path("config.json").read_text(encoding="utf-8")
+await session.prompt(
+    f'告诉我 buildId 的值：\n\n<file name="config.json">\n{content}\n</file>'
+)
 
-| 模型 | `stop_reason` | 回复 |
-|---|---|---|
-| `glm-5v-turbo` | `end_turn` | 红色 |
-| `kimi-k2.6` | `end_turn` | 红色 |
-| `deepseek-v4-flash` | `end_turn` | 我没有看到您上传的图片 |
-| `minimax-m3` | `end_turn` | 目前没有看到附带的图片 |
+# ② 大文件：resource_link 指向公网 URL，服务端下载后交给 Agent 读
+await session.prompt([
+    {"type": "text", "text": "这个 JSON 里 name 字段的值是什么？"},
+    {
+        "type": "resource_link",
+        "uri": "https://example.com/pkg.json",
+        "name": "pkg.json",
+        "mimeType": "application/json",
+    },
+])
+```
 
-后两个模型 `SupportsImages` 同样是 `True`，但拿到 image block 后读不到图，且 `stop_reason` 仍是 `end_turn` —— **只看 `stop_reason` 判断不出图片是否生效**，必须校验回复内容。
+`resource_link` 的两条硬要求：
 
-**② 模型绑在版本上。** 只把 `model` 传给 `agents.create()` 不生效，沙箱仍用服务端默认模型。要用指定模型必须在 `versions.create(CreateVersionOpts(model=...))` 上传，再用该版本建会话。
+- **`uri` 必须是公网可 GET 的 http(s) URL** —— `file://` 与内网地址（SSRF 防护）都不行；
+  它是**指针**语义，不是内容载体。
+- **单文件上限 100 MiB。**
 
-**③ base64 必须是完整有效的图片。** 服务端把 `data` 原样透传给模型 provider，残缺图片（例如 chunk 长度声明越界、缺 `IEND`）会被 provider 以 `400 the request parameters were rejected by the model provider` 拒掉，表现为 `stop_reason == "refusal"`。这类失败看着像多模态链路不通，实际是素材坏了。
+> 没有「向沙箱上传文件」的接口。`resource` 与 `audio` 协议上存在但服务端不处理，
+> 内容被静默丢弃且 `stop_reason` 仍是 `end_turn` —— 别用这两个类型传内容。
+
+**模型绑在版本上。** 只把 `model` 传给 `agents.create()` 不生效，沙箱仍用服务端默认模型。
+要用指定模型必须在 `versions.create(CreateVersionOpts(model=...))` 上传，再用该版本建会话。
 
 ### `session.subscribe(listener)`
 
@@ -823,6 +838,18 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 取消进行中的对话。幂等，未建连时为空操作。
 
+行为：
+
+| 观察点 | 实际 |
+|------|------|
+| 是否真的停止 | ✅ 调用后不再产生新的 `agent_message_chunk` |
+| `cancel()` 自身耗时 | ~2s，**不是立即返回** |
+| `prompt` 的 `stop_reason` | **`"end_turn"`**，不是 `"cancelled"` |
+
+⚠️ **别用 `stop_reason == "cancelled"` 判断是否取消成功** —— 服务端当前回的是
+`end_turn`，与正常结束无法区分。要判断只能靠调用方自己的标记（例如在调
+`cancel()` 前置一个 flag），或比较 `cancel()` 前后收到的 chunk 数。
+
 ### `session.set_model(model_id)`
 
 切换本会话模型。
@@ -850,10 +877,21 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 | `A2AEndpoint` | `str` | 对外 card 发现地址 |
 | `A2AStatus` | `str` | `DRAFT` / `REGISTERED` / `DISABLED` / `NONE` / `UNKNOWN`（大写枚举） |
 
-`A2AEnabled` 与 `A2AStatus` **不同源，必须分开看**：前者是你的声明，后者是注册中心里 card 的真实状态。card 注册由**发布 prod 版本**触发，所以「开关已开但未发布 prod」时 `A2AEnabled=True` 而 `A2AStatus="NONE"` —— **此时对外调不通**。
+`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是注册中心里 card 的真实状态。注册由 `a2a.update()` / `a2a.enable()` 的开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED` 并分配 `A2AEndpoint`。
 
-> 服务端已把四个 `A2A*` 字段收进 **`AgentInfo["A2AConfig"]`** 嵌套结构，
-> 直读 `info["A2AEnabled"]` 会 `KeyError`；`agent.a2a.get()` 已内部适配。
+状态流转：
+
+| 时机 | `A2AEnabled` | `A2AStatus` |
+|------|------|------|
+| 从未开启 | `False` | `"NONE"` |
+| `enable()` 后 | `True` | `"REGISTERED"` |
+| `disable()` 后 | `False` | `"DISABLED"` |
+
+`NONE`（从未注册）与 `DISABLED`（注册过又关掉）语义不同；`UNKNOWN` 表示注册中心查询失败。
+`A2APublicRef` / `A2AEndpoint` 一旦分配即长期保留，停用后仍回显 —— **判断能否对外调用要看 `A2AStatus`，不能看 `A2AEndpoint` 是否非空**。
+
+> 四个 `A2A*` 字段收在 **`AgentInfo["A2AConfig"]`** 嵌套结构里，
+> 直读 `info["A2AEnabled"]` 会 `KeyError`；用 `agent.a2a.get()` 读取。
 
 > 技能清单不在此返回。读 skills 需 `agent.versions.get(id).manifest_dict()["a2a"]["skills"]`。
 
@@ -886,9 +924,30 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 #### `list_available(agent_id, opts=None)`
 
-发现企业内可绑定的 A2A Agent。`agent_id` 用于排除自身并标记已绑定项。
+发现企业内**尚未绑定**到指定 Agent 的 A2A Agent。
+
+**入参**：`agent_id: str`（必填，绑定状态的归属主体）、`opts: ListExternalAgentsOpts | PageOpts | None`（只有分页字段生效）
 
 **出参**：`Page[ExternalAgentInfo]`
+
+服务端会**排除 Agent 自身**（即便自己已开启 A2A 并注册过，也不出现在自己的可选列表里）。
+
+⚠️ **本方法不感知版本** —— 绑定按 `(AgentId, VersionId)` 存储，但这里不下发 `VersionId`，
+服务端按初始版本判断。所以把某个外部 Agent 绑到**非初始版本**后，它**仍会出现在**
+这个可选列表里（总数不变）。要看某版本下还有哪些可绑，用
+`agent.external_agents.list(ListExternalAgentsOpts(bound="UNBOUND", version_id=...))`。
+
+> `opts` 里的 `bound` 被本方法忽略（固定下发 `UNBOUND`）；`version_id` 服务端接受但
+> **不影响结果**。
+
+**两个查询方法的对照** —— 同一个 `DescribeExternalAgentList`，挂在不同层级、默认 filter 相反：
+
+| 方法 | 层级 | 下发的 `Bound` | 用途 |
+|------|------|------|------|
+| `client.external_agents.list_available(agent_id)` | 租户级 | 固定 `UNBOUND` | 挑一个来绑 |
+| `agent.external_agents.list()` | Agent 级 | 默认 `BOUND`，可改 | 看已经绑了哪些 |
+
+在 `client.external_agents` 上**没有** `list()`，在 `agent.external_agents` 上**没有** `list_available()`。
 
 ### 10.2 Agent 级：`agent.external_agents`
 
@@ -899,16 +958,53 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 | `list(opts=None)` | `ListExternalAgentsOpts \| None` | `Page[ExternalAgentInfo]`（默认 `bound="BOUND"`） |
 | `get(a2a_agent_id, opts=None)` | `str`、`RequestOpts \| None` | `ExternalAgentInfo` |
 
+⚠️ **`get()` 只能查到落在初始版本的绑定** —— 服务端 `DescribeExternalAgent`
+**不接受 `VersionId`**（传了报 `UnknownParameter`），固定按初始版本查。绑到其他版本的
+条目调 `get()` 会抛：
+
+```
+NotFoundError: external agent not bound to this agent   # ResourceNotFound.ExternalAgent
+```
+
+这个报错**不代表绑定失败** —— 用 `list(ListExternalAgentsOpts(bound="BOUND", version_id=...))`
+仍能查到。要查非初始版本的绑定详情，只能走 `list()` 后自行筛选 `A2AAgentId`。
+
 `BindExternalAgentOpts` / `UnbindExternalAgentOpts` / `ListExternalAgentsOpts` 的
-公共字段 `version_id`：指定绑定落在父 Agent 的哪个版本，**缺省落在当前编辑版本
-（default）**。绑定按 `(AgentId, VersionId)` 存储 —— 在 test 版本上绑定必须显式
-传 `version_id`，缺省会落进 default，读起来像没绑上。注意指定**已发布**版本会直接
-改变该版本的运行时行为（prod 本是发版时刻的冻结快照）。
+公共字段 `version_id`：指定绑定落在父 Agent 的哪个版本，**缺省落在当前编辑版本**。
+绑定按 `(AgentId, VersionId)` 存储 —— 要绑到其他版本上必须显式传 `version_id`，
+缺省会落进初始版本，读起来像没绑上。注意指定**已发布**版本会直接改变该版本的
+运行时行为（已发布版本本是发版时刻的冻结快照）。
+
+⚠️ **`unbind()` 必须传与 `bind()` 相同的 `version_id`** —— 它按
+`(AgentId, BindingId, VersionId)` 定位。三种情况都抛同一个
+`NotFoundError`（`ResourceNotFound.ExternalAgent`，`retryable=False`），
+**无法从错误区分是哪种**：
+
+| 情况 | 结果 |
+|------|------|
+| 重复解绑（已解过） | `NotFoundError` —— **不幂等** |
+| `binding_id` 不存在 | `NotFoundError` |
+| 绑在 test-1 却省略 `version_id` | `NotFoundError` |
+
+所以解绑前用 `list(ListExternalAgentsOpts(bound="BOUND", version_id=...))`
+确认状态，别靠捕异常判断。
 
 `ListExternalAgentsOpts` 额外支持 `bound: Literal["BOUND", "UNBOUND", "ALL"]`
-（默认 `BOUND`）：`ALL` 不下发 filter，走服务端缺省返回合并全集（含通配行）。
+（默认 `BOUND`）：`ALL` 返回全部（已绑定 + 未绑定）。
 
 `ExternalAgentInfo`：`A2AAgentId` / `BindingId`（仅已绑定）/ `Name` / `Description` / `IconUrl` / `Endpoint` / `A2AVersion` / `A2ASkillSet` / `Bound`
+
+`Bound` 是**真值标记**，不是恒回显的布尔开关：
+
+| 查询方式 | 是否回显 `Bound` |
+|------|------|
+| `list(ListExternalAgentsOpts(bound="BOUND", version_id=...))` | ✅ 全部为 `True` |
+| `list(ListExternalAgentsOpts(bound="ALL", version_id=...))` | 仅已绑定项为 `True`，未绑定项是 `None` |
+| `bound="UNBOUND"` / `list_available()` | ❌ 不回显该 key |
+| **任意视图但不传 `version_id`** | ❌ 不回显 |
+
+判断绑定状态用 `item.get("Bound") is True`；不传 `version_id` 时这个字段完全不可用 ——
+因为绑定按 `(AgentId, VersionId)` 存储，不指定版本服务端无从判断。
 
 > 技能集合字段是 **`A2ASkillSet`**、标识字段是 **`A2ASkillId`**，不再是 `Skills` / `Id`。
 > 另：`DescribeAvailableExternalAgentList` 已合并进 `DescribeExternalAgentList`，
@@ -920,110 +1016,258 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 ---
 
-## 11. 沙箱模板（client.sandbox_templates）
+## 11. 目录资源查询（连接器 / 技能 / 专家）
 
-沙箱模板是**租户级**基础设施，对应 AGS 侧的 SandboxTool（计费资源），决定 Agent 版本
-建箱时的网络形态（公网 / 接入客户 VPC）。**CRD，无 Update、无单查。**
+这三类是**平台侧已存在的资源**，只能查询：查到 ID 后回填到 Agent 或版本上。
+创建与管理走控制台（服务端也只暴露了只读 Action）。
 
-```python
-# 创建（异步：返回 CREATING，不等待就绪）
-tpl = await client.sandbox_templates.create(CreateSandboxTemplateOpts(
-    display_name='生产 VPC 沙箱',
-    network_mode='VPC',
-    vpc_id='vpc-xxx',
-    subnet_ids=['subnet-xxx'],
-    security_group_ids=['sg-xxx'],
-))
+### 11.0 三者的配置入口互不相同
 
-# 之后建版本时引用（此时模板通常已 ACTIVE）
-await agent.versions.create(CreateVersionOpts(
-    version_type='test',
-    sandbox_template_id=tpl['TemplateId'],
-))
+这是最容易搞错的地方 —— **连接器不进 manifest，技能和专家只能进 manifest**：
 
-# 删除
-result = await client.sandbox_templates.delete(tpl['TemplateId'])
-print(result.referenced_version_count)
+| 资源 | 查询 | 配置入口 | 最终落点 |
+|---|---|---|---|
+| 连接器 | `client.connectors.list()` | `connector_ids`（Action 入参） | manifest 的 `mcp_servers`（由服务端写入） |
+| 技能 | `client.skills.list()` | `ManifestBuilder.skills()` | manifest 的 `skills` |
+| 专家 | `client.experts.list()` | `ManifestBuilder.experts()` | manifest 的 `experts` |
+
+连接器只传 ID，条目由服务端写入。**自己再往 manifest 里写 `mcp_servers` 会重复**。
+
+⚠️ **连接器凭据失效会硬阻断整个对话** —— 绑一个 `Status: "ACTIVE"` 但凭据
+已失效的连接器后，`prompt()` 不再回答任何问题，只回：
+
+```
+连接器 **<slug>** 凭据校验被拒绝，请联系管理员排查。
 ```
 
-### 三个服务端行为决定 SDK 形态
+`stop_reason` 仍是 `"end_turn"`，**从协议层看不出失败**。要注意两点：
 
-1. **创建是异步两阶段**。`create()` 只保证「AGS 已受理」，返回 `CREATING`，**不等待就绪**。
-   服务端后台轮询收敛为 `ACTIVE`/`FAILED`（约 5s）。只有 `ACTIVE` 模板才能被版本引用。
-2. **无 Update**。AGS 不支持修改，模板不可变 —— 改配置需新建模板。
-3. **无单查**。只有 `DescribeSandboxTemplateList`，列表项即完整详情。不提供 `get()`。
+1. **`ConnectorItem["Status"]` 不反映凭据可用性** —— `ACTIVE` 只表示连接器本身启用
+2. 这与「skill / expert ID 不存在」完全不同 —— 后者静默降级（能力缺失但对话正常），
+   连接器凭据失败是**整体阻断**
 
-### `client.sandbox_templates.create(opts)`
+排查时先摘掉连接器建个新会话对比（`migrate()` 不重建沙箱内 MCP，必须新建会话）。
 
-**入参** `CreateSandboxTemplateOpts`（dataclass，亦继承 `RequestOpts`）：
+出参的 `Source`（`BUILTIN`）小写后即 manifest 里的 `type`（`builtin`）。
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `display_name` | `str` | ✅ | 规格名称，≤128 **字节**（UTF-8，约 42 个中文），可重复 |
-| `description` | `str` | | ≤512 **字节**（UTF-8，约 170 个中文） |
-| `ags_region` | `str` | | 缺省取 client region；AGS 是地域级资源，不可迁移 |
-| `network_mode` | `'PUBLIC' \| 'VPC'` | | 默认 `PUBLIC` |
-| `vpc_id` | `str` | VPC 必填 | 客户 VPC |
-| `subnet_ids` | `list[str]` | VPC 必填 | **最多 1 个**（先去空白、去重再计数） |
-| `security_group_ids` | `list[str]` | VPC 必填 | **最多 3 个**（先去空白、去重再计数） |
+完整闭环：
 
-**出参**：`CreateSandboxTemplateResult` —— **窄出参**，只有五个字段：
+```python
+# 1. 查
+skills = await client.skills.list("BUILTIN", ListSkillsOpts(limit=50))
+experts = await client.experts.list("BUILTIN")
+connectors = await client.connectors.list_active()
+
+# 2. 配
+agent = await client.agents.create(
+    CreateAgentOpts(
+        agent_name="运维助手",
+        manifest=(
+            ManifestBuilder()
+            .system_prompt("你是运维助手")
+            .skills([{"type": "builtin", "id": s["SkillId"]} for s in skills.items])
+            .experts([{"type": "builtin", "id": e["ExpertId"]} for e in experts.items])
+            .build()
+        ),
+        # 连接器走独立入参，不进 manifest
+        connector_ids=[c["ConnectorId"] for c in connectors.items],
+    )
+)
+```
+
+### 11.1 分页口径的差异
+
+服务端三个 Action 的分页方式不统一，SDK 对外**统一成 `offset` / `limit`**：
+
+| 资源 | 服务端入参 | 上限 | SDK 处理 |
+|---|---|---|---|
+| 技能 / 专家 | `Offset` / `Limit` | **200** | 原样透传 |
+| 连接器 | `PageNumber` / `PageSize`（1 基准） | **100** | 内部换算成页码 |
+
+连接器域没有偏移量入参，因此 **`offset` 必须是 `limit` 的整数倍**，否则
+抛 `ValidationError`（页码表达不了非页边界的偏移，不静默
+取到邻近的一页）。
+
+上限：`MAX_CATALOG_PAGE_LIMIT`（200）/ `MAX_CONNECTOR_PAGE_LIMIT`（100），超限抛 `ValidationError`。
+
+### 11.2 `client.connectors.list(opts=None)`
+
+`DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
+
+**入参** `ListConnectorsOpts`（继承 `PageOpts`）：`offset` / `limit` / `filters`
+
+可用 filter 名：
+
+| name | 匹配 | 取值 |
+|---|---|---|
+| `Name` | 子串 | 任意字符串 |
+| `Status` | 精确 | `ACTIVE` / `DISABLED` |
+| `Source` | 精确 | `ENTERPRISE_AGENT` / `ASSISTANT` |
+
+⚠️ 与技能 / 专家不同，连接器域对**未知 filter 名静默忽略**（拼错会拿到未过滤
+的全量），而技能 / 专家是直接报错。
+
+**出参** `Page[ConnectorItem]`。`ConnectorItem` 的三个标识不要混用：
 
 | 字段 | 说明 |
-|------|------|
-| `TemplateId` | 新建模板的业务 ID（`tpl-xxxxxxxxxxxx`） |
-| `Status` | 受理结果：`CREATING` 已受理待就绪 / `FAILED` 受理失败。**不会是 `ACTIVE`** |
-| `ErrorMessage` | 失败原因（`Status=FAILED` 时有值） |
-| `AGSStatus` | AGS 原始状态，排障用 |
-| `AGSStatusReason` | AGS 状态原因原文。比归纳后的 `ErrorMessage` 更有诊断价值（如某地域 AGS 后端不可用会返回 `ResourceUnavailable.Provider`），展示失败原因时优先取它 |
+|---|---|
+| `ConnectorId` | 主表 ID，跨版本稳定 —— **配置时用这个** |
+| `ConnectorSlug` | slug，等于 manifest 里 `mcp_servers` 条目的 `name` |
+| `ConnectorKey` | **版本级** key（含 `-v{N}` 后缀），由服务端反推，调用方不应自己拼 |
+| `Name` / `Description` / `AvatarUrl` | |
+| `Source` | `ENTERPRISE_AGENT` / `ASSISTANT` |
+| `EnterpriseId` | 归属企业 ID，回显即调用方主账号 Uin |
+| `Type` | `MCP_SERVER` / `A2A` / `API_SERVICE` |
+| `ServiceUrl` | |
+| `AuthModes` | `list[str]`，取值 `NONE` / `ONEID` / `OAUTH2_IDP` |
+| `LatestVersionNo` | `int` |
+| `Status` | `ACTIVE` / `DISABLED` |
+| `CreatorId` / `CreatedTime` / `ModifiedTime` | |
 
-不含 `DisplayName` / `NetworkMode` / 时间戳等 —— 创建接口只回「受理结果」。
-需要完整模板信息请用 `list()`。
+### 11.3 `client.connectors.list_active(opts=None)`
 
-> ⚠️ AGS 受理失败时**不抛异常**，返回 `Status='FAILED'` 的记录（服务端有意设计）。
+等价于自己追加 `Filter(name="Status", values=["ACTIVE"])`。
+`DISABLED` 的连接器绑上去不生效，绝大多数场景要的是这个。
 
-**本地校验**（不发请求，抛 `ValidationError`）：`display_name` 必填且 ≤128 **字节**
-（UTF-8，服务端 Go `len()` 数字节）；VPC 模式三样必填；`subnet_ids` /
-`security_group_ids` 先去空白、去重再计数（与服务端 `dedupNonEmpty` 同口径），
-超过 1 / 3 拒绝；**PUBLIC 模式传 VPC 参数显式拒绝**（服务端会静默丢弃，易造成误解）。
+### 11.3.1 `strip_gateway_mcp_servers(manifest)` —— 改绑定前必须先摘条目
 
-### `client.sandbox_templates.list(opts=None, *, network_mode=None, status=None)`
+**不用它就无法解绑连接器。**
 
-**唯一查询入口**（无单查）。建版本选模板时传 `status='ACTIVE'` 过滤 ——
-`CREATING` 尚无 AGSToolId、`FAILED` 无法建箱、`DELETING` 正在回收，三者都不能
-被版本引用。
-**出参** `Page[SandboxTemplate]`。
+回传 manifest 时，服务端只新增/覆盖 `connector_ids` 里出现的条目，**不会删除**
+manifest 里残留的旧条目。所以「读回 → 改 → 原样回传」会让解绑静默失效：
 
-> VPC 模板还需 `RouteStatus == 'ACTIVE'` 且 `RouteEffective is True` 才真正
-> 可绑定，仅看 `Status` 不够。
+```python
+# ❌ conn-2 的条目被原样回传，服务端不删它 —— 解绑失败且无报错
+v = await agent.versions.get(version_id)
+mft = json.loads(v.snapshot["Manifest"])
+mft["system_prompt"] = "改点东西"
+await v.update(UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"]))
 
-### `client.sandbox_templates.delete(template_id, opts=None)`
+# ✅ 先摘掉全部网关条目，再由 connector_ids 声明最终要绑的
+from managed_agent_sdk import strip_gateway_mcp_servers
 
-同步回收，失败可安全重试。**允许删除仍被引用的模板**；返回
-`DeleteSandboxTemplateResult.referenced_version_count` 提示仍在引用的版本数。
-仍有运行中实例时抛 `ConflictError`（`FailedOperation.SandboxTemplateInUse`）。
+res = strip_gateway_mcp_servers(v.snapshot["Manifest"])
+res.manifest["system_prompt"] = "改点东西"
+await v.update(UpdateVersionOpts(manifest=res.manifest, connector_ids=["conn-1"]))
+```
 
-### 在 Agent/Version 中引用模板
+**入参**：manifest 字典或 JSON 字符串（回读到的 `Manifest` 是字符串）
 
-模板只能在**版本级**绑定，3 处 opts 支持 `sandbox_template_id`：
-`versions.create` / `versions.create_from_source`（覆盖源版本）/
-`version.update`（仅 `DEFAULT`/`TEST`）。
+**出参** `StripGatewayMcpResult`：
 
-> `agents.create` **不支持** —— 服务端虽接收 `SandboxTemplateId`，但建号链路
-> 不消费它，`default` 版本的模板恒为空。
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `manifest` | `dict[str, Any]` | 摘除后的 manifest（**新字典**，入参不被修改），可安全回传 |
+| `stripped` | `list[GatewayMcpEntry]` | 被摘掉的条目 = 当前绑了哪些连接器 |
+
+`GatewayMcpEntry`：`name`（= `ConnectorSlug`）/ `url` / `connector_key`。
+
+想保留某个连接器，就把它的 `name` 反查成 `ConnectorId` 放进 `connector_ids`；
+想解绑就不放 —— **摘掉 + 不回传**，才算真的解绑。
+
+只摘连接器产生的条目。自己声明的直连 MCP、A2A 出站条目 `a2a-agents`、形状异常的条目
+一律原样保留。
+
+### 11.3.2 `bound_connector_slugs(manifest)`
+
+只想知道「当前绑了哪些」时用它，等价于
+`[e.name for e in strip_gateway_mcp_servers(m).stripped]`。返回 slug 列表
+（即 `ConnectorSlug`），可用 `client.connectors.list()` 反查成 `ConnectorId`。
+
+### 11.4 `client.skills.list(source, opts=None)`
+
+`DescribeSkillList`。
+
+**`source` 必填**，且是**数据通路判别而非筛选条件**：
+
+| 取值 | 数据源 | 备注 |
+|---|---|---|
+| `BUILTIN` | 平台预置库 | |
+| `CUSTOM` | 本企业自建库 | |
+| `AUTHORIZED` | 跨企业授权库 | 可配 `account_id` / `agent_id` 收窄 |
+
+三条通路数据源不同，**一次查不全**，要各查一次再合并。
+
+**入参** `ListSkillsOpts`：`offset` / `limit` / `filters` / `account_id` / `agent_id`
+
+可用 filter 名：
+
+| name | 匹配 | 取值 |
+|---|---|---|
+| `SkillId` | 精确，多值 OR | 技能 ID，**最多 100 个** |
+| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `SkillId` |
+| `PublishStatus` | 精确 | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
+| `Status` | 精确 | `ENABLED` / `DISABLED` / `ALL` |
+
+三点要注意：**未知 filter 名直接报错**（不像连接器静默忽略）；带 `SkillId` 时
+切换为按 ID 批量模式，**分页参数被忽略**；默认口径是**不过滤** —— 草稿与已停用
+的技能都会返回，`AUTHORIZED` 例外（服务端强制只返回已发布且启用的）。
+
+**出参** `SkillPage`（继承 `Page[SkillItem]`，多一个 `counts`）：
+
+| 字段 | 说明 |
+|---|---|
+| `SkillId` | `skill_` 前缀 —— 回填到 `skills()` 的 `id` |
+| `Source` | `BUILTIN` / `CUSTOM` |
+| `Name` | slug，仅 `CUSTOM` 返回 |
+| `DisplayName` / `Description` / `Icon` | |
+| `SkillVersion` | `v` 前缀 + 1~3 段数字，如 `v1.0.0` |
+| `DownloadUrl` | `CUSTOM` / `AUTHORIZED` 为预签名 URL |
+| `Enabled` | `bool` |
+
+`counts` 为 `SkillCounts`（`Builtin` / `Custom` / `Total`），服务端可能不返回时为 `None`。
+
+### 11.5 `client.experts.list(source, opts=None)`
+
+`DescribeExpertList`。
+
+**`source` 必填，且只有 `BUILTIN` / `CUSTOM`** —— 服务端校验白名单**不含
+`AUTHORIZED`**（与技能不同），传了会被拒。
+
+**入参** `ListExpertsOpts`：`offset` / `limit` / `filters`（没有 `account_id` / `agent_id`）
+
+可用 filter 名：
+
+| name | 匹配 | 取值 |
+|---|---|---|
+| `ExpertId` | 精确，多值 OR | 专家 ID，**最多 100 个** |
+| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `ExpertId` |
+| `PublishStatus` | 精确，**大小写敏感** | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
+
+与技能的三处差异：专家**不支持 `Status`** filter（传了报 `unsupported filter name`）；
+`PublishStatus` **大小写敏感**（技能侧做了大写归一，专家侧没做）；未知 filter
+名同样直接报错。
+
+**出参** `ExpertPage`（继承 `Page[ExpertItem]`，多一个 `counts`）。服务端列表项
+与详情**共用同一结构**，故字段比 `SkillItem` 多：
+
+| 字段 | 说明 |
+|---|---|
+| `ExpertId` | `ex_` 前缀，最长 15 字符 |
+| `Source` | `BUILTIN` / `CUSTOM` |
+| `Name` | slug，仅 `CUSTOM` 返回 |
+| `DisplayName` / `Description` / `Icon` | |
+| `ExpertVersion` | **无 `v` 前缀**（默认 `1.0.0`），与技能形态不同 |
+| `CategoryId` / `CategoryName` | `CategoryName` 仅 `BUILTIN` 返回 |
+| `PublishStatus` | 仅 `CUSTOM` 返回 |
+| `Enabled` | `bool` |
+| `DisabledReason` / `DownloadUrl` / `UpdatedBy` | |
+| `Status` | `ENABLED` / `DISABLED` |
+| `ZipFileName` / `ZipMd5` / `ZipSha256` | |
+| `ZipSizeBytes` | **字符串序列化的 int64**（服务端规避 JS 精度丢失） |
+| `ModifiedTime` | |
 
 ---
 
 ## 12. ManifestBuilder
 
-Manifest 在协议层是 JSON 字符串，本 builder 提供类型化构建与本地校验。
+Manifest 在协议层是 JSON 字符串，本 builder 提供类型化构建。
 
 ```python
 manifest = (
     ManifestBuilder()
     .system_prompt("你是日志分析专家")
     .skills(["sk-log-parse"])
-    .mcp_server({"name": "fs", "command": "npx", "args": ["-y", "@mcp/fs"]})
     .secret("API_KEY", "${source.api_key}")
     .env_var("TZ", "Asia/Shanghai")
     .build()
@@ -1037,19 +1281,30 @@ manifest = (
 | `system_prompt(prompt)` | `str` | `self` | 覆盖式 |
 | `skills(ids)` | `list[str]` | `self` | **累加** |
 | `experts(ids)` | `list[str]` | `self` | **累加** |
-| `mcp_server(server)` | `ManifestMcpServer` | `self` | 累加 |
 | `secret(key, value)` | `str, str` | `self` | 值支持 `${source.api_key}` 占位符 |
 | `env_var(key, value)` | `str, str` | `self` | |
-| `a2a_skills(skills)` | `list[ManifestA2ASkill]` | `self` | 覆盖式。只写技能清单，**开关走 `agent.a2a.enable()`** |
-| `set(key, value)` | `str, Any` | `self` | 任意自定义字段 |
+| `set(key, value)` | `str, Any` | `self` | 自定义扩展，统一写入 `metadata.<key>`（保留字段如 `version` 会被拒绝） |
 | `to_dict()` | — | `dict` | 未序列化 |
 | `build()` | — | `str` | JSON 字符串 |
 
-`ManifestMcpServer`：`name` / `command` / `args` / `env` / `url`。`command` 与 `url` **二选一**，都不传抛 `ValidationError`。
+### 不由 builder 承载的两类配置
+
+manifest 里的 `mcp_servers` 与 `a2a.skills` **由服务端写入**，builder 不提供对应方法。
+client 侧自己拼这两个字段会与服务端写入重复。
+
+| manifest 字段 | 正确入口 | 服务端行为 |
+|---|---|---|
+| `mcp_servers` | `CreateAgentOpts(connector_ids=...)`<br>`UpdateVersionOpts(connector_ids=...)` | 每个连接器对应一条条目 |
+| `a2a.skills` | `agent.a2a.enable(skills=...)`<br>`agent.a2a.update(...)` | 处理 `ModifyAgentA2AConfig` 时回写 |
 
 **校验**：`to_dict()` / `build()` 要求至少有 `system_prompt` 或一个 skill。
 
-产出结构用 snake_case（`system_prompt` / `mcp_servers`），`version` 为 `MANIFEST_VERSION`（`"2.0"`）。
+⚠️ **白名单外的顶层字段不报错，而是被服务端静默丢弃**（落库前做一次白名单
+投影）。所以拼错字段名的表现是「能力静默失效」而不是 400 —— 这正是要用
+builder 而非手拼 JSON 的原因。真正会被拒绝的只有三类：顶层不是 JSON object、
+已声明字段的**类型**不匹配、超过 256 KiB。
+
+产出结构用 snake_case（`system_prompt`），`version` 为 `MANIFEST_VERSION`（`"2.0"`）。
 
 ---
 
@@ -1068,7 +1323,7 @@ manifest = (
 | `ServerError` | 500 | `server_error` | 服务端内部错误 |
 | `ServiceUnavailableError` | 503 | `service_unavailable` | 依赖不可用 |
 | `NetworkError` | — | `service_unavailable` | 传输层失败，**无 `capi_code`** |
-| `TimeoutError` | — | — | SDK 内部超时 |
+| `TimeoutError` | — | — | 请求超时 |
 | `ValidationError` | — | — | 本地校验失败，**未发请求** |
 
 `retryable` 为 `True` 的仅 `rate_limit` / `server_error` / `service_unavailable`。**它只是提示，SDK 不会自动重试。**
@@ -1088,7 +1343,8 @@ except NotFoundError:
     pass       # 版本不存在或不属于该 Agent
 except NetworkError as e:
     # 不确定是否已执行 —— 先 session.info() 查状态
-    print(e.capi_code, e.request_id)
+    # （NetworkError 没有 capi_code：请求可能根本没到服务端）
+    print(e.request_id)
 ```
 
 `ValidationError` 在**发请求之前**抛出，说明参数写错了，重试无意义。
@@ -1117,17 +1373,18 @@ client = ManagedAgentClient(ClientOpts(
 
 | 类型 | 字段 |
 |------|------|
-| `AgentInfo` | `AgentId` `AgentName` `Description` `AvatarUrl` `IsDebug` `RoutingSet` `ActiveSessionCount` `CreatedTime` `ModifiedTime` `A2AConfig`（含 `A2AEnabled` `A2APublicRef` `A2AEndpoint` `A2AStatus`） |
+| `AgentInfo` | `AgentId` `AgentName` `Description` `AvatarUrl` `IsDebug` `RoutingSet` `ActiveSessionCount` `AccountId` `CreatedTime` `ModifiedTime` `A2AConfig`（含 `A2AEnabled` `A2APublicRef` `A2AEndpoint` `A2AStatus`） |
 | `AgentListItem` | `AgentInfo` 的子集，见 §5 |
-| `VersionInfo` | `VersionId` `AgentId` `VersionName` `VersionType` `Status` `Description` `Model` `Manifest` `CreatedTime` `ModifiedTime` |
-| `VersionBrief` | 见 §6 |
-| `SessionInfo` / `SessionBrief` | 见 §7 |
+| `VersionInfo` | `VersionId` `AgentId` `VersionName` `Status` `Description` `Model` `Manifest` `SessionCount` `CreatedTime` `ModifiedTime` |
+| `AgentVersionItem` | 见 §6 |
+| `SessionInfo` / `SessionItem` | 见 §7 |
 | `MessageEvent` / `Message` / `ToolCall` / `TokenUsage` | 见 §7.3 |
 | `ExternalAgentInfo` / `A2ASkillItem` | 见 §10.2 |
 | `A2AConfig` | 见 §9 |
 | `BuiltinModel` | 见 §4.0 |
-| `SandboxTemplate` | 见 §11 |
-| `CreateSandboxTemplateResult` | 窄出参，仅 `TemplateId` `Status` `ErrorMessage` `AGSStatus` `AGSStatusReason`，见 §11 |
+| `ConnectorItem` | 见 §11.2 |
+| `SkillItem` / `SkillCounts` | 见 §11.4 |
+| `ExpertItem` / `ExpertCounts` | 见 §11.6 |
 | `RoutingItem` | `VersionId`（str）`Weight`（float） |
 
 两个易错点：
@@ -1139,25 +1396,38 @@ client = ManagedAgentClient(ClientOpts(
 
 | 类型 | 取值 |
 |------|------|
-| `VersionType`（出参） | `"DEFAULT"` / `"TEST"` / `"PROD"`（大写枚举，CAPI 规范 1.2.2） |
-| `CreatableVersionType`（入参） | `"test"` / `"prod"`（小写，SDK 转 `IsTest`） |
 | `VersionStatus` | `"DRAFT"` / `"ENABLED"` / `"DISABLED"`（大写枚举，CAPI 规范 1.2.2） |
 | `SessionStatus` | `"CREATING"` / `"ACTIVE"` / `"IDLE"` / `"MIGRATING"` / `"FAILED"` / `"ARCHIVED"` |
-| `SessionSource` | `"cloud"` / `"channel"` / `"scheduledTask"` / `"a2a"` |
+| `SessionSource` | `"CLOUD"` / `"CHANNEL"` / `"SCHEDULED_TASK"` / `"A2A"`（大写枚举） |
 | `A2AStatus` | `"DRAFT"` / `"REGISTERED"` / `"DISABLED"` / `"NONE"` / `"UNKNOWN"` |
 | `MessageEventType` | `"USER"` / `"ASSISTANT"` / `"TOOL"` |
 | `ToolCallStatus` | `"PENDING"` / `"IN_PROGRESS"` / `"SUCCEEDED"` / `"FAILED"` |
-| `CapiErrorType` | 8 值，见 §13 |
-| `SandboxTemplateStatus` | `"CREATING"` / `"ACTIVE"` / `"FAILED"` / `"DELETING"` |
-| `SandboxTemplateRouteStatus` | `"NOT_APPLICABLE"` / `"WAITING"` / `"PENDING"` / `"ACTIVE"` / `"DETACHING"` / `"FAILED"` / `"CLEANED"` |
-| `SandboxNetworkMode` | `"PUBLIC"` / `"VPC"` |
-| `AgentSortBy` | `"created_at"` / `"updated_at"`（**小写**，直传存储层列白名单） |
+| `CapiErrorType` | 8 值，见 §12 |
+| `AgentSortBy` | `"created_at"` / `"updated_at"`（**小写**，仅支持这两个取值） |
 | `SessionSortBy` | `"CREATED_AT"` / `"UPDATED_AT"` / `"LAST_ACTIVE_AT"`（**大写**，CAPI 枚举） |
 | `SortDirection` | `"ASC"` / `"DESC"` |
+| `SkillSource`（入参） | `"BUILTIN"` / `"CUSTOM"` / `"AUTHORIZED"` |
+| `ExpertSource`（入参） | `"BUILTIN"` / `"CUSTOM"`（**无 `AUTHORIZED`**） |
+| `PublishStatus` | `"DRAFT"` / `"PUBLISHED"` |
+| `EnabledStatus` | `"ENABLED"` / `"DISABLED"` |
+| `ConnectorStatus` | `"ACTIVE"` / `"DISABLED"` |
+| `ConnectorSource` | `"ENTERPRISE_AGENT"` / `"ASSISTANT"` |
+| `ConnectorType` | `"MCP_SERVER"` / `"A2A"` / `"API_SERVICE"` |
+| `ConnectorAuthMode` | `"NONE"` / `"ONEID"` / `"OAUTH2_IDP"` |
+
+`SessionStatus` 有两个易误解的取值：
+
+- **`IDLE` 不代表沙箱已释放** —— 它表示「上一轮对话结束、等待下一轮输入」，
+  是秒级翻转的轮次状态，沙箱照常运行。服务端还把 Runtime 级的「休眠」也映射到
+  这个值上，**两者无法从 SDK 侧区分**。
+- **`ARCHIVED` 无法主动进入** —— 服务端没有归档接口，该状态只在异常路径
+  （初始化失败、Runtime 被删）下由服务端写入，不是「正常用完后的终态」。
 
 ### 入参类型（`dataclass`，snake_case）
 
-`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`CreateSandboxTemplateOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`、`ManifestMcpServer`、`ManifestA2ASkill`
+`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`
+
+目录资源查询：`ListConnectorsOpts`、`ListSkillsOpts`、`ListExpertsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
 
 ### 配置类型
 
@@ -1172,7 +1442,7 @@ client = ManagedAgentClient(ClientOpts(
 | `DEFAULT_API_VERSION` | `"2026-07-09"` |
 | `DEFAULT_REGION` | `"ap-beijing"` |
 | `DEFAULT_TIMEOUT_MS` | `30000` |
-| `MAX_PAGE_LIMIT` | `200` |
-| `MODEL_LIST_MAX_PAGE_LIMIT` | `100` |
-| `MAX_MESSAGE_LIMIT` | `100` |
+| `MAX_PAGE_LIMIT` | `100`（agent / version / session / model 等域） |
+| `MAX_CATALOG_PAGE_LIMIT` | `200`（技能 / 专家域，服务端上限更宽） |
+| `MAX_CONNECTOR_PAGE_LIMIT` | `100`（连接器域） |
 | `MANIFEST_VERSION` | `"2.0"` |

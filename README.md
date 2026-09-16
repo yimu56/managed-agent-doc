@@ -42,14 +42,27 @@ SDK 覆盖 Agent 生命周期与对话：
 | 域 | 覆盖 |
 |---|---|
 | Agent 增删改查 / 流量分发 | 是 |
-| 版本管理（default / test / prod） | 是 |
+| 版本管理（配置快照与切流） | 是 |
 | 会话与 ACP 对话 | 是 |
 | A2A Inbound（对外提供能力） | 是 |
 | A2A Outbound（调用外部 Agent） | 是 |
+| 连接器 / 技能 / 专家的**查询与配置** | 是 |
 
-Skill 管理、Expert 管理、ScheduledTask 定时任务、ChannelBinding、Monitor 监控、Entitlement 权益这几个域不在 SDK 范围内，请用控制台或直接调云 API。Manifest 里可以引用已有的 skill 与 expert（填 ID），但创建与管理它们需走控制台。
+最后一项只覆盖「查列表 → 配到 Agent 上」这条链路，**不含创建与编辑**。三类资源的配置入口不统一，容易配错：
 
-调用未封装的 Action 时用逃生舱 `client.capi.call(...)`，用法见各语言文档。
+| 资源 | 查询 | 配置入口 | 最终落点 |
+|---|---|---|---|
+| 连接器（MCP） | `client.connectors.list()` | `connectorIds` / `connector_ids`（Action 入参） | 服务端物化成 manifest 的 `mcp_servers` |
+| 技能 | `client.skills.list()` | `ManifestBuilder.skills()` | manifest 的 `skills` |
+| 专家 | `client.experts.list()` | `ManifestBuilder.experts()` | manifest 的 `experts` |
+
+连接器只把 ID 交给服务端，由它查网关地址后物化，**调用方自己往 manifest 里写 `mcp_servers` 会与之重复**。改动已有绑定前必须先用 `stripGatewayMcpServers()` 摘掉回读到的网关条目，否则解绑不生效（服务端按条目名 upsert，不做 prune）。
+
+以下域不在 SDK 范围内，请用控制台或直接调云 API：Skill / Expert / Connector 的**创建与编辑**、ScheduledTask 定时任务、ChannelBinding、Monitor 监控、Entitlement 权益。
+
+这些 Action 需要自行用腾讯云官方 SDK 调用，本 SDK 不提供透传入口，底层的云 API 客户端不对外导出。
+
+⚠️ 服务端**不校验** manifest 里 skill / expert ID 的存在性 —— 填了不存在的 ID 依然创建成功，但该能力在运行期静默缺失。ID 建议直接取自 `skills.list()` / `experts.list()` 的返回，不要手写。
 
 ## 三个必须先知道的约定
 
@@ -57,7 +70,7 @@ Skill 管理、Expert 管理、ScheduledTask 定时任务、ChannelBinding、Mon
 
 **不做控制面自动重试。** 请求失败直接抛异常。`Create*` 类接口非幂等且服务端不提供 `ClientToken`，重试 `CreateAgentSession` 会重复拉起沙箱并产生真实费用。异常上的 `retryable` 仅作信息提示，SDK 自身不据此行动。唯一例外是 ACP 断线重连（`Last-Event-ID` 断点续传，不重放 prompt），那是连接层状态恢复。
 
-**会话即沙箱，会计费。** 创建会话每次都拉起一个真实沙箱，按时长计费，用完记得断开连接。
+**会话即沙箱，且不会自动回收。** 创建会话每次都拉起一个真实沙箱，占用计算与磁盘资源。注意 `disconnect()` / `close()` **只断开 ACP 连接，不释放沙箱** —— 服务端既没有销毁会话的接口，也没有空闲超时回收（`IDLE` 只是「上一轮对话结束」的轮次状态，沙箱照常运行）。所以要复用会话，别在循环里反复新建；需要清理时目前只能走控制台。
 
 ## 变更记录
 

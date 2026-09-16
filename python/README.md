@@ -46,10 +46,14 @@ async def main() -> None:
             )
         )
 
-        # 2. 创建测试版本
-        version = await agent.versions.create(CreateVersionOpts(version_type="test"))
+        # 2. 创建版本（manifest 服务端必填）
+        version = await agent.versions.create(
+            CreateVersionOpts(
+                manifest=ManifestBuilder().system_prompt("你是日志分析专家").build(),
+            )
+        )
 
-        # 3. 创建会话（会拉起沙箱，产生真实费用）
+        # 3. 创建会话（拉起真实沙箱，不会自动回收 —— 尽量复用）
         session = await agent.sessions.create(
             CreateSessionOpts(version_id=version.version_id)
         )
@@ -88,28 +92,81 @@ print(text)
 
 | 对象 | 职责 |
 | --- | --- |
-| `ManagedAgentClient` | 入口，持有 `agents` / `sessions` / `sandbox_templates` / `external_agents` |
+| `ManagedAgentClient` | 入口，持有 `agents` / `sessions` / `models` / `external_agents` / `connectors` / `skills` / `experts` |
 | `Agent` | 单个 Agent，持有 `versions` / `sessions` / `a2a` / `external_agents` |
-| `Version` | 版本（不可变配置快照），三态 `default` / `test` / `prod` |
+| `Version` | 版本（不可变配置快照） |
 | `Session` | 会话，控制面元信息 + ACP 数据面对话 |
 | `ManifestBuilder` | 流式构造 Agent 配置清单 |
 
-## 版本三态
+## 目录资源（连接器 / 技能 / 专家）
 
-| 类型 | 产生方式 | 可编辑 |
-| --- | --- | --- |
-| `default` | `agents.create()` 时自动创建，唯一 | 是 |
-| `test` | `versions.create(version_type="test")` | 是 |
-| `prod` | `versions.create(version_type="prod")` | 否（冻结） |
+三类资源的**配置入口不统一**，这是最容易配错的地方：
 
-创建 prod 版本不等于对外生效，需再调 `agent.update_routing()` 切流。
+| 资源 | 查询 | 配置入口 | 最终落点 |
+| --- | --- | --- | --- |
+| 连接器（MCP） | `client.connectors.list()` | `connector_ids`（Action 入参） | 服务端物化成 manifest 的 `mcp_servers` |
+| 技能 | `client.skills.list()` | `ManifestBuilder.skills()` | manifest 的 `skills` |
+| 专家 | `client.experts.list()` | `ManifestBuilder.experts()` | manifest 的 `experts` |
+
+技能与专家进 manifest，连接器**不进** —— 只把 ID 交给服务端，由它查网关地址后物化。
+
+```python
+# 1. 查
+skills = await client.skills.list("BUILTIN", ListSkillsOpts(limit=50))
+experts = await client.experts.list("BUILTIN")
+connectors = await client.connectors.list_active()
+
+# 2. 配（三者可同时传，服务端各步操作的 manifest 字段互不相交）
+agent = await client.agents.create(
+    CreateAgentOpts(
+        agent_name="运维助手",
+        manifest=(
+            ManifestBuilder()
+            .system_prompt("你是运维专家")
+            .skills([{"type": "builtin", "id": s["SkillId"]} for s in skills.items])
+            .experts([{"type": "builtin", "id": e["ExpertId"]} for e in experts.items])
+            .build()
+        ),
+        connector_ids=[c["ConnectorId"] for c in connectors.items],  # 独立入参
+    )
+)
+```
+
+`source` 入参是**数据通路判别而非筛选条件**，必填。注意专家侧只认
+`BUILTIN` / `CUSTOM`，**没有 `AUTHORIZED`**（与技能不同），传了会被服务端拒。
+
+**改绑定前必须先摘网关条目**，否则解绑永远不生效 —— 服务端对 `mcp_servers`
+按条目名 upsert 且不 prune：
+
+```python
+res = strip_gateway_mcp_servers(version.snapshot.get("Manifest") or "{}")
+res.manifest["system_prompt"] = "改点东西"
+await version.update(
+    UpdateVersionOpts(manifest=res.manifest, connector_ids=["conn-1"])
+)
+# res.stripped 就是原先绑了哪些连接器（GatewayMcpEntry 列表）
+```
+
+只想知道当前绑了哪些用 `bound_connector_slugs()`。
+
+⚠️ 服务端**不校验** skill / expert ID 的存在性。填了不存在的 ID 依然创建成功，
+但该能力运行期静默缺失，只能在对话时发现 —— ID 建议直接取自 `list()` 的返回。
+
+## 版本
+
+创建 Agent 时服务端自动生成一个初始版本，之后可以用 `versions.create()` /
+`versions.create_from_source()` 追加。已发布的版本是冻结的，调 `update()`
+会被 SDK 本地拦截。
+
+创建版本不等于对外生效，需再调 `agent.update_routing()` 切流。
 
 ## 两条约定
 
 **入参 snake_case，出参 PascalCase。** 出参原样透传云 API 字段名，便于对照官方文档排查：
 
 ```python
-agent.snapshot.AgentId      # 出参保持云 API 形态
+agent.snapshot["AgentId"]        # 出参保持云 API 形态
+agent.snapshot.get("Manifest")   # 可选字段用 get()，snapshot 是 TypedDict
 ```
 
 **不做控制面自动重试。** `Create*` 类接口非幂等且服务端不提供 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并产生真实费用。异常上的 `retryable` 字段仅作信息提示。
@@ -119,11 +176,13 @@ agent.snapshot.AgentId      # 出参保持云 API 形态
 ## 错误处理
 
 ```python
-from managed_agent_sdk import CapiError, ConflictError, NotFoundError
+from managed_agent_sdk import CapiError, ConflictError, NotFoundError, UpdateVersionOpts
 
 try:
-    await agent.versions.create(CreateVersionOpts(version_type="prod"))
+    await version.update(UpdateVersionOpts(model="deepseek-v3"))
 except ConflictError as e:
+    print(e.capi_code, e.request_id)
+except NotFoundError as e:
     print(e.capi_code, e.request_id)
 except CapiError as e:
     print(e.type, e.retryable)
@@ -131,28 +190,13 @@ except CapiError as e:
 
 排障请带上 `request_id`，它对定位服务端问题很关键。
 
-## 已知问题
+## 注意事项
 
-以下是**服务端契约缺陷**，SDK 按设计原则不做兜底（客户端各自兜底会漏，且让同一份数据在多处呈现不同形状）。已登记待服务端修复，与 Node 版同源。
+以下是使用中容易踩的行为细节，SDK 对这些不做兜底，按下面的方式处理：
 
-### 沙箱模板的时间零值不是 `None`
+### A2A skills 要从 Manifest 读
 
-Agent / Version / Session 域的时间字段无值即缺省，判空用 `if not t` 即可。**沙箱模板域例外** —— 它的 `CreatedTime` / `ModifiedTime` 由 Go `time.Time` 序列化且不带 `omitempty`，而 Go 的 `omitempty` 对 struct 不生效，零值会输出成看似合法的 `"0001-01-01T00:00:00Z"`：
-
-```python
-# ⚠️ 这两种写法都拦不住
-t = tpl.get("CreatedTime") or ""   # "0001-01-01T00:00:00Z" 非空
-if not tpl.get("CreatedTime"):     # 非空字符串，判断为 False
-    ...
-
-# ✅ 检查前缀
-created = tpl.get("CreatedTime")
-valid = created if created and not created.startswith("0001-01-01") else None
-```
-
-### A2A skills 读不回来
-
-`agent.a2a.get()` **不返回 skills** —— 服务端 `AgentInfo` 出参受白名单限制，且缺独立的读接口。当前只能绕道：
+`agent.a2a.get()` 的返回**不含 skills**，读技能清单需要绕道版本快照：
 
 ```python
 v = await agent.versions.get(default_version_id)
@@ -161,11 +205,11 @@ skills = v.manifest_dict().get("a2a", {}).get("skills")
 
 ### 外部 A2A 凭证无法轮换
 
-服务端缺 `ModifyExternalAgentCredential`，只能「注销 + 重注册」，而**注销会连带删除所有绑定关系**。生产环境请谨慎。
+外部 Agent 的凭证暂不支持修改，只能「注销 + 重注册」，而**注销会连带删除所有绑定关系**。生产环境请谨慎。
 
 ### `ActiveSessionCount` 缺省不等于 0
 
-服务端带 `omitempty` 且用指针区分「未统计」与「统计为 0」，且只有 `DescribeAgent` 读路径填充。字段缺省时应回退占位展示，不能当 0。
+`ActiveSessionCount` 字段缺省表示「未统计」，与「统计为 0」不同——字段缺省时应回退占位展示，不能当 0。
 
 ## 完整 API 参考
 

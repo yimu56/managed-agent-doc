@@ -8,4 +8,6 @@ managed-agent-sdk（Python）的所有重要更新都会记录在这里。
 
 ### 🎉 新功能
 
-- 首个版本：Managed Agent 控制面（Agent / Version / Session / SandboxTemplate / ExternalAgent）与 ACP 数据面
+- 首个版本：Managed Agent 控制面（Agent / Version / Session / ExternalAgent）与 ACP 数据面
+- 目录资源查询与配置：连接器（`client.connectors`）、技能（`client.skills`）、专家（`client.experts`），
+  含 `strip_gateway_mcp_servers()` / `bound_connector_slugs()` 两个 manifest 辅助函数
