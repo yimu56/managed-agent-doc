@@ -974,10 +974,6 @@ NotFoundError: external agent not bound to this agent   # ResourceNotFound.Exter
 判断绑定状态用 `item.get("Bound") is True`；不传 `version_id` 时这个字段完全不可用 ——
 因为绑定按 `(AgentId, VersionId)` 存储，不指定版本服务端无从判断。
 
-> 技能集合字段是 **`A2ASkillSet`**、标识字段是 **`A2ASkillId`**，不再是 `Skills` / `Id`。
-> 另：`DescribeAvailableExternalAgentList` 已合并进 `DescribeExternalAgentList`，
-> 由 `Filters[Bound]`（`BOUND` / `UNBOUND` / 缺省=全部）区分视图。
-
 凭证不回显。`unbind` 用 `bind` 返回的 `binding_id`。
 
 > ⚠️ 重复 `bind` 的行为服务端未定义。

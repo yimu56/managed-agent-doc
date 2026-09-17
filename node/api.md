@@ -978,10 +978,6 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 > `opts` 里的 `bound` 被本方法忽略（固定下发 `UNBOUND`）；`versionId` 服务端接受但
 > **不影响结果**。
 
-> **`DescribeAvailableExternalAgentList` 已下线** —— 服务端把它合并进
-> `DescribeExternalAgentList`，绑定状态改由 `Filters[Bound]` 表达
-> （`BOUND` / `UNBOUND` / 缺省 = 全部）。本方法固定下发 `UNBOUND`。
-
 **两个查询方法的对照** —— 同一个 `DescribeExternalAgentList`，挂在不同层级、默认 filter 相反：
 
 | 方法 | 层级 | 下发的 `Bound` | 用途 |
@@ -1059,9 +1055,6 @@ NotFoundError: external agent not bound to this agent   // ResourceNotFound.Exte
 因为绑定按 `(AgentId, VersionId)` 存储，不指定版本服务端无从判断。
 
 凭证不回显。`unbind` 用 `bind` 返回的 `bindingId`。
-
-> 技能集合字段是 **`A2ASkillSet`**、标识字段是 **`A2ASkillId`**（服务端标识统一
-> `XxxId` 形态），不再是 `Skills` / `Id`。
 
 ---
 
