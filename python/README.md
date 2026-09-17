@@ -155,8 +155,7 @@ await version.update(
 ## 版本
 
 创建 Agent 时服务端自动生成一个初始版本，之后可以用 `versions.create()` /
-`versions.create_from_source()` 追加。已发布的版本是冻结的，调 `update()`
-会被 SDK 本地拦截。
+`versions.create_from_source()` 追加。
 
 创建版本不等于对外生效，需再调 `agent.update_routing()` 切流。
 

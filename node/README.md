@@ -190,11 +190,8 @@ await agent.versions.get(versionId);
 await version.update({ model?, manifest?, description?, connectorIds? });
 ```
 
-`versions.create()` 的 `manifest` **服务端必填**（空值会被 SDK 本地
-`ValidationError` 拦截，不发请求）。要从已有版本派生用 `createFromSource()`，
-那里 `manifest` 不传即沿用源版本。
-
-已发布的版本是冻结的，调 `update()` 会被 SDK 本地拦截，省一次注定失败的往返。
+`versions.create()` 的 `manifest` **服务端必填**，空值抛 `ValidationError`。
+要从已有版本派生用 `createFromSource()`，那里 `manifest` 不传即沿用源版本。
 
 ⚠️ **创建版本不等于对外生效** —— 需再调 `agent.updateRouting()` 切流。
 
@@ -407,7 +404,7 @@ try {
     await version.update({ model });
 } catch (err) {
     if (err instanceof ConflictError) {
-        // 服务端拒绝：如修改已冻结的版本
+        // 服务端拒绝的操作
     } else if (err instanceof NotFoundError) {
         // 资源不存在
     }

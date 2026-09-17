@@ -433,8 +433,6 @@ await agent.update_routing([
 `create_from_source()` 追加新版本。版本承载配置快照（`model` / `manifest`），
 互不影响。
 
-已发布的版本是**冻结**的：调 `update()` 抛 `ValidationError`。初始版本不可废弃（服务端拒绝）。
-
 创建版本不等于对外生效，要再调 `agent.update_routing()` 切流量。
 
 ### `agent.versions.create(opts)`
@@ -529,12 +527,8 @@ await agent.update_routing([
 
 **出参**：`VersionInfo`
 
-全部字段为 `None` 时 SDK **本地**抛 `ValidationError`（服务端
-`InvalidParameter.NoUpdatableField`）—— `connector_ids` 计入可更新字段，
-只改连接器是合法诉求。
-
-已发布的版本已冻结 —— SDK 依据快照**本地**抛 `ValidationError`，不发请求；
-快照信息不足时不拦，交由服务端裁决。
+全部字段为 `None` 时抛 `ValidationError`（服务端 `InvalidParameter.NoUpdatableField`）——
+`connector_ids` 计入可更新字段，只改连接器是合法诉求。
 
 ### 读取 manifest
 
@@ -949,8 +943,7 @@ NotFoundError: external agent not bound to this agent   # ResourceNotFound.Exter
 `BindExternalAgentOpts` / `UnbindExternalAgentOpts` / `ListExternalAgentsOpts` 的
 公共字段 `version_id`：指定绑定落在父 Agent 的哪个版本，**缺省落在当前编辑版本**。
 绑定按 `(AgentId, VersionId)` 存储 —— 要绑到其他版本上必须显式传 `version_id`，
-缺省会落进初始版本，读起来像没绑上。注意指定**已发布**版本会直接改变该版本的
-运行时行为（已发布版本本是发版时刻的冻结快照）。
+缺省会落进初始版本，读起来像没绑上。
 
 ⚠️ **`unbind()` 必须传与 `bind()` 相同的 `version_id`** —— 它按
 `(AgentId, BindingId, VersionId)` 定位。三种情况都抛同一个
