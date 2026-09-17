@@ -978,8 +978,24 @@ NotFoundError: external agent not bound to this agent   # ResourceNotFound.Exter
 | `bound="UNBOUND"` | ❌ 不回显该 key |
 | **任意视图但不传 `version_id`** | ❌ 不回显 |
 
-判断绑定状态用 `item.get("Bound") is True`；不传 `version_id` 时这个字段完全不可用 ——
-因为绑定按 `(AgentId, VersionId)` 存储，不指定版本服务端无从判断。
+判断绑定状态用 `is_bound(item)`
+—— 别直接取值判断，三种形态行为不一致：
+
+```python
+from managed_agent_sdk import is_bound
+
+page = await agent.external_agents.list(
+    ListExternalAgentsOpts(bound="ALL", version_id=version_id)
+)
+bound = [x for x in page.items if is_bound(x)]
+```
+
+它取 `Bound is True` **或** `BindingId` 非空 —— 服务端这两个字段严格同源（出自
+同一次绑定查找），互为印证，而 `BindingId` 是字符串、不受三态困扰。
+
+⚠️ 它**不能区分「未绑定」与「查询时没传 `version_id`」** —— 后者服务端两个字段
+都不回显，同样返回 `False`。绑定按 `(AgentId, VersionId)` 存储，查询务必带
+`version_id`，否则结果无意义。
 
 凭证不回显。`unbind` 用 `bind` 返回的 `binding_id`。
 
@@ -1415,3 +1431,11 @@ client = ManagedAgentClient(ClientOpts(
 | `MAX_CATALOG_PAGE_LIMIT` | `200`（技能 / 专家域，服务端上限更宽） |
 | `MAX_CONNECTOR_PAGE_LIMIT` | `100`（连接器域） |
 | `MANIFEST_VERSION` | `"2.0"` |
+
+### 工具函数
+
+| 函数 | 用途 |
+|------|------|
+| `is_bound(item)` | 把三态 `Bound` 收敛成布尔，见 §10.1 |
+| `strip_gateway_mcp_servers(manifest)` | 改连接器绑定前摘掉服务端物化的网关条目，见 §11.3.1 |
+| `bound_connector_slugs(manifest)` | 读出 manifest 里已绑定的连接器 slug，见 §11.3.2 |

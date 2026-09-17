@@ -1042,7 +1042,7 @@ NotFoundError: external agent not bound to this agent   // ResourceNotFound.Exte
 | `Endpoint` | `string?` | 外部 A2A Server URL |
 | `A2AVersion` | `string?` | 外部 card 声明的版本号 |
 | `A2ASkillSet` | `A2ASkillItem[]?` | 元素含 `A2ASkillId` / `Name` / `Description` |
-| `Bound` | `boolean?` | **仅当该项已绑定到所查版本时回显 `true`**，见下 |
+| `Bound` | `boolean \| null?` | **仅当该项已绑定到所查版本时回显 `true`**，见下 |
 
 `Bound` 是**真值标记**，不是恒回显的布尔开关：
 
@@ -1053,8 +1053,21 @@ NotFoundError: external agent not bound to this agent   // ResourceNotFound.Exte
 | `list({ bound: 'UNBOUND', ... })` | ❌ 不回显该 key |
 | **任意视图但不传 `versionId`** | ❌ 不回显 |
 
-判断绑定状态用 `item.Bound === true`；不传 `versionId` 时这个字段完全不可用 ——
-因为绑定按 `(AgentId, VersionId)` 存储，不指定版本服务端无从判断。
+**判断绑定状态用 `isBound(item)`** —— 别直接写 `if (item.Bound)`，三种形态行为不一致：
+
+```ts
+import { isBound } from '@tencent-ai/managed-agent-sdk';
+
+const page = await agent.externalAgents.list({ bound: 'ALL', versionId });
+const bound = page.items.filter(isBound);
+```
+
+它取 `Bound === true` **或** `BindingId` 非空 —— 服务端这两个字段严格同源（出自
+同一次绑定查找），互为印证，而 `BindingId` 是字符串、不受三态困扰。
+
+⚠️ 它**不能区分「未绑定」与「查询时没传 `versionId`」** —— 后者服务端两个字段都
+不回显，同样返回 `false`。绑定按 `(AgentId, VersionId)` 存储，查询务必带
+`versionId`，否则结果无意义。
 
 凭证不回显。`unbind` 用 `bind` 返回的 `bindingId`。
 
@@ -1535,3 +1548,11 @@ ManifestBuilder 相关：`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRef
 | `MAX_PAGE_LIMIT` | `100`（agent / version / session / model 等域） |
 | `MAX_CATALOG_PAGE_LIMIT` | `200`（技能 / 专家域，服务端上限更宽） |
 | `MAX_CONNECTOR_PAGE_LIMIT` | `100`（连接器域） |
+
+### 工具函数
+
+| 函数 | 用途 |
+|------|------|
+| `isBound(item)` | 把三态 `Bound` 收敛成布尔，见 §9.1 |
+| `stripGatewayMcpServers(manifest)` | 改连接器绑定前摘掉服务端物化的网关条目，见 §10.3.1 |
+| `boundConnectorSlugs(manifest)` | 读出 manifest 里已绑定的连接器 slug，见 §10.3.2 |
