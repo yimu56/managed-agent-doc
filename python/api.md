@@ -222,7 +222,7 @@ res.get("stopReason")    # ❌ AttributeError
 分界线是**控制面（云 API）vs 数据面（ACP）**：前者由本 SDK 定义、遵循「原样透传服务端字段」；
 后者的类型来自上游 `agent-client-protocol` 包，本 SDK 不改造它。`session.messages()` 属于
 **控制面**（走 `DescribeMessageEventList`），所以仍是 `TypedDict` —— 取 token 用量写
-`event["Message"]["TokenUsage"]`。
+`event.get("Message", {}).get("TokenUsage")`（**不是每个事件都有**，见 §7.3）。
 
 签名、`{"Response": {...}}` 信封拆解、`Response.Error` → 异常均由官方 SDK 承担，两端一致。
 
@@ -619,11 +619,11 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 | `Message` | `Message` | 仅 `USER` / `ASSISTANT` |
 | `ToolCall` | `ToolCall` | 仅 `TOOL` |
 
-`Message`：`Content`（已服务端脱敏，仍应按不可信文本渲染）/ `TokenUsage`（仅 `ASSISTANT`）
+`Message`：`Content`（已服务端脱敏，仍应按不可信文本渲染）/ `TokenUsage`（**仅该轮收尾的 `ASSISTANT` 携带**，见下）
 
 `ToolCall`：`ToolCallId` / `ToolName` / `Status`（`PENDING`/`IN_PROGRESS`/`SUCCEEDED`/`FAILED`）/ `Input` / `Output`（JSON 字符串）/ `StartedAt` / `EndedAt` / `DurationMs`
 
-`TokenUsage`：`InputTokens` / `OutputTokens` / `TotalTokens` / `Scope`（`TURN` = 整轮口径，**不可归因到单个工具调用**）
+`TokenUsage`：`InputTokens` / `OutputTokens` / `TotalTokens` / `Scope`（`TURN` = **整轮累计**，不可归因到单个工具调用，也不可与同轮其它分段相加）
 
 ```python
 page = await session.messages(MessageListOpts(event_types=["TOOL"]))
@@ -633,6 +633,64 @@ for e in page.items:
     else:
         print(e["Message"]["Content"])
 ```
+
+#### 读 token 用量
+
+这是 SDK 里**唯一**能拿到用量的地方：
+
+| 来源 | 有没有 |
+|------|--------|
+| `session.messages()` 的 `Message["TokenUsage"]` | ✅ |
+| `session.info()` | ❌ 出参无 token 字段 |
+| `session.prompt()` 的返回值 | ❌ 只有 `stop_reason` |
+| ACP `usage_update` 通知 | ❌ 协议有定义，实测从不下发 |
+
+⚠️ **不是每个 `ASSISTANT` 事件都带 `TokenUsage`。** 一轮对话可能分段输出多个
+`ASSISTANT` 事件，服务端只在该轮**正常收尾**时写入，数值是整轮累计。实测一个
+11 个 `ASSISTANT` 事件的轮次里只有最后一个带用量：
+
+```
+Seq=    4  USER
+Seq=  102  ASSISTANT  ✅ TotalTokens=23024      ← 第 1 轮收尾
+Seq=  110  USER
+Seq=  136  ASSISTANT  ❌ 无                ┐
+Seq=  558  ASSISTANT  ❌ 无                │ 同一轮的分段输出
+   …（共 9 段）                            │
+Seq=11865  ASSISTANT  ❌ 无                ┘
+Seq=12335  ASSISTANT  ✅ TotalTokens=113629     ← 第 2 轮收尾，已涵盖上面 9 段
+```
+
+所以**按「有没有 `TokenUsage`」筛，等价于按轮次聚合**：
+
+```python
+page = await session.messages(MessageListOpts(limit=100))
+
+# ✅ 每个 TokenUsage 代表一个完整轮次
+turns = [u for e in page.items if (u := e.get("Message", {}).get("TokenUsage"))]
+total = sum(u.get("TotalTokens", 0) for u in turns)
+print(f"{len(turns)} 轮，共 {total} tokens")
+```
+
+```python
+# ❌ 错的：大部分 ASSISTANT 事件没有 TokenUsage
+wrong = [
+    e["Message"]["TokenUsage"]["TotalTokens"]
+    for e in page.items if e["EventType"] == "ASSISTANT"
+]   # KeyError
+```
+
+`event_types=["ASSISTANT"]` 仍可用来减少传输量，但过滤后**不代表每条都有用量**。
+
+⚠️ **轮次未正常收尾时服务端不写用量** —— 模型反问用户、工具失败、用户取消都属此类：
+
+```
+Seq=  4  USER
+Seq=129  TOOL       Read/FAILED
+Seq=471  ASSISTANT  ❌ 无用量
+Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
+```
+
+这意味着**求和结果会低于真实消耗**。做计费或配额时必须知悉这一点。
 
 ### `session.migrate(version_id, opts=None)`
 
@@ -698,6 +756,10 @@ for e in page.items:
 **出参**：`PromptResponse`（来自 `acp.schema`），字段 `stop_reason`。
 
 > **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离，要拼接文本请用 `on_chunk` 或 `subscribe`。
+
+> **token 用量也不在返回值里** —— `PromptResponse` 只有 `stop_reason`；ACP 协议虽定义了
+> `usage_update` 通知，但实测从不下发。要读用量请在本轮结束后调
+> `session.messages()`，见 [§7.3 读 token 用量](#读-token-用量)。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发）。
 

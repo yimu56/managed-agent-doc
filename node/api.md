@@ -647,7 +647,7 @@ const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `Content` | `string?` | 已在服务端对凭证与内部路径脱敏，仍应按不可信文本安全渲染 |
-| `TokenUsage` | `TokenUsage?` | 仅 `ASSISTANT` 携带 |
+| `TokenUsage` | `TokenUsage?` | **仅该轮收尾的 `ASSISTANT` 携带**，见下 |
 
 `ToolCall`：
 
@@ -669,18 +669,75 @@ const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
 | `InputTokens` | `number?` | |
 | `OutputTokens` | `number?` | |
 | `TotalTokens` | `number?` | |
-| `Scope` | `string?` | `TURN` = 整轮口径，**不可归因到单个工具调用** |
+| `Scope` | `string?` | `TURN` = **整轮累计**，不可归因到单个工具调用，也不可与同轮其它分段相加 |
 
 ```ts
-const page = await session.messages({ eventTypes: ['ASSISTANT'] });
+const page = await session.messages({ limit: 100 });
 for (const e of page.items) {
     if (e.EventType === 'TOOL') {
         console.log(e.ToolCall?.ToolName, e.ToolCall?.Status);
     } else {
-        console.log(e.Message?.Content, e.Message?.TokenUsage?.TotalTokens);
+        console.log(e.Message?.Content);
     }
 }
 ```
+
+#### 读 token 用量
+
+这是 SDK 里**唯一**能拿到用量的地方：
+
+| 来源 | 有没有 |
+|------|--------|
+| `session.messages()` 的 `Message.TokenUsage` | ✅ |
+| `session.info()` | ❌ 出参无 token 字段 |
+| `session.prompt()` 的返回值 | ❌ 只有 `stopReason` |
+| ACP `usage_update` 通知 | ❌ 协议有定义，实测从不下发 |
+
+⚠️ **不是每个 `ASSISTANT` 事件都带 `TokenUsage`。** 一轮对话可能分段输出多个
+`ASSISTANT` 事件，服务端只在该轮**正常收尾**时写入，数值是整轮累计。实测一个
+11 个 `ASSISTANT` 事件的轮次里只有最后一个带用量：
+
+```
+Seq=    4  USER
+Seq=  102  ASSISTANT  ✅ TotalTokens=23024      ← 第 1 轮收尾
+Seq=  110  USER
+Seq=  136  ASSISTANT  ❌ 无                ┐
+Seq=  558  ASSISTANT  ❌ 无                │ 同一轮的分段输出
+   …（共 9 段）                            │
+Seq=11865  ASSISTANT  ❌ 无                ┘
+Seq=12335  ASSISTANT  ✅ TotalTokens=113629     ← 第 2 轮收尾，已涵盖上面 9 段
+```
+
+所以**按「有没有 `TokenUsage`」筛，等价于按轮次聚合**：
+
+```ts
+const page = await session.messages({ limit: 100 });
+
+// ✅ 每个 TokenUsage 代表一个完整轮次
+const turns = page.items.flatMap(e => e.Message?.TokenUsage ?? []);
+const total = turns.reduce((s, u) => s + (u.TotalTokens ?? 0), 0);
+console.log(`${turns.length} 轮，共 ${total} tokens`);
+```
+
+```ts
+// ❌ 错的：大部分 ASSISTANT 事件没有 TokenUsage
+const wrong = page.items
+    .filter(e => e.EventType === 'ASSISTANT')
+    .map(e => e.Message!.TokenUsage!.TotalTokens);   // 大量 undefined
+```
+
+`eventTypes: ['ASSISTANT']` 仍可用来减少传输量，但过滤后**不代表每条都有用量**。
+
+⚠️ **轮次未正常收尾时服务端不写用量** —— 模型反问用户、工具失败、用户取消都属此类：
+
+```
+Seq=  4  USER
+Seq=129  TOOL       Read/FAILED
+Seq=471  ASSISTANT  ❌ 无用量
+Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
+```
+
+这意味着**求和结果会低于真实消耗**。做计费或配额时必须知悉这一点。
 
 ### `session.migrate(versionId, opts?)`
 
@@ -756,6 +813,10 @@ for (const e of page.items) {
 | `stopReason` | `string` | 本轮结束原因，如 `end_turn` |
 
 > **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离，要拼接文本请用 `onChunk` 或 `subscribe`。
+
+> **token 用量也不在返回值里** —— `PromptResponse` 只有 `stopReason`；ACP 协议虽定义了
+> `usage_update` 通知，但实测从不下发。要读用量请在本轮结束后调
+> `session.messages()`，见 [§6.3 读 token 用量](#sessionmessagesopts)。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发），无需调用方加锁。
 
