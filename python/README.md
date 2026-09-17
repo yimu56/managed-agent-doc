@@ -92,7 +92,7 @@ print(text)
 
 | 对象 | 职责 |
 | --- | --- |
-| `ManagedAgentClient` | 入口，持有 `agents` / `sessions` / `models` / `external_agents` / `connectors` / `skills` / `experts` |
+| `ManagedAgentClient` | 入口，持有 `agents` / `sessions` / `models` / `connectors` / `skills` / `experts` |
 | `Agent` | 单个 Agent，持有 `versions` / `sessions` / `a2a` / `external_agents` |
 | `Version` | 版本（不可变配置快照） |
 | `Session` | 会话，控制面元信息 + ACP 数据面对话 |

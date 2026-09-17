@@ -183,7 +183,6 @@ interface Filter {
 | `agents` | — | Agent 管理，见 §4 |
 | `sessions` | — | 跨 Agent 会话查询，见 §6.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
-| `externalAgents` | `ExternalAgentRegistry` | 外部 Agent 注销与发现，见 §9.1 |
 
 ---
 
@@ -339,7 +338,7 @@ for (;;) {
 | `versions` | — | §5 |
 | `sessions` | — | §6.2 |
 | `a2a` | — | §8 |
-| `externalAgents` | `AgentExternalAgents` | §9.2 |
+| `externalAgents` | `AgentExternalAgents` | §9.1 |
 
 `snapshot` 在 `update` / `updateRouting` / `a2a.update` 成功后自动刷新。
 
@@ -949,47 +948,18 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 
 ## 9. A2A Outbound
 
-让自己的 Agent 调用外部 A2A Agent。
+让自己的 Agent 调用外部 A2A Agent。**入口只有一个**：`agent.externalAgents`。
 
 > **外部 Agent 从哪来** —— 它们由 **Agent Registry** 注册与管理，SDK 不提供注册入口
 > （控制台同样不提供）。SDK 负责的是「把已注册的外部 Agent 绑到自己的 Agent 上」这层。
-> 因此 `listAvailable()` 列出的是**企业内已注册**的 A2A Agent；新接入的外部 Agent
-> 若不在列表里，说明它还没在 Registry 注册完成。
+> 因此查询列出的是**企业内已注册**的 A2A Agent；新接入的外部 Agent 若不在列表里，
+> 说明它还没在 Registry 注册完成。
 >
 > 对应地，SDK **不暴露注销**（`UnregisterExternalAgent`）：注销是租户级破坏性操作，
 > 会连带删除该租户下**所有** Agent 对它的绑定且不可逆。既然注册不归 SDK 管，
 > 就不该给出一个无法自行恢复的注销。要注销请到 Agent Registry 操作。
 
-### 9.1 租户级：`client.externalAgents`
-
-#### `listAvailable(agentId, opts?)`
-
-发现企业内**尚未绑定**到指定 Agent 的 A2A Agent。
-
-**入参**：`agentId: string`（必填，绑定状态的归属主体）、`opts?: ListExternalAgentsOpts`（只有分页字段生效）
-
-**出参**：`Promise<Page<ExternalAgentInfo>>`
-
-服务端会**排除 Agent 自身**（即便自己已开启 A2A 并注册过，也不出现在自己的可选列表里）。
-
-⚠️ **本方法不感知版本** —— 绑定按 `(AgentId, VersionId)` 存储，但这里不下发 `VersionId`，
-服务端按初始版本判断。所以把某个外部 Agent 绑到**非初始版本**后，它**仍会出现在**
-这个可选列表里（总数不变）。要看某版本下还有哪些可绑，用
-`agent.externalAgents.list({ bound: 'UNBOUND', versionId })`。
-
-> `opts` 里的 `bound` 被本方法忽略（固定下发 `UNBOUND`）；`versionId` 服务端接受但
-> **不影响结果**。
-
-**两个查询方法的对照** —— 同一个 `DescribeExternalAgentList`，挂在不同层级、默认 filter 相反：
-
-| 方法 | 层级 | 下发的 `Bound` | 用途 |
-|------|------|------|------|
-| `client.externalAgents.listAvailable(agentId)` | 租户级 | 固定 `UNBOUND` | 挑一个来绑 |
-| `agent.externalAgents.list()` | Agent 级 | 默认 `BOUND`，可改 | 看已经绑了哪些 |
-
-在 `client.externalAgents` 上**没有** `list()`，在 `agent.externalAgents` 上**没有** `listAvailable()`。
-
-### 9.2 Agent 级：`agent.externalAgents`
+### 9.1 `agent.externalAgents`
 
 | 方法 | 入参 | 出参 |
 |------|------|------|
@@ -997,6 +967,36 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `unbind(bindingId, opts?)` | `string`、`UnbindExternalAgentOpts?` | `Promise<{ status: string }>` |
 | `list(opts?)` | `ListExternalAgentsOpts?` | `Promise<Page<ExternalAgentInfo>>`（默认 `bound='BOUND'`） |
 | `get(a2aAgentId, opts?)` | `string`、`RequestOpts?` | `Promise<ExternalAgentInfo>` |
+
+#### 怎么找「可以绑定」的外部 Agent
+
+用 `list()` 的 `UNBOUND` 视图 —— 三种视图共用同一个 `DescribeExternalAgentList`：
+
+| `bound` | 含义 |
+|---------|------|
+| `'BOUND'`（默认） | 已绑定到本 Agent 的 |
+| `'UNBOUND'` | **尚未绑定的 —— 从这里挑一个喂给 `bind()`** |
+| `'ALL'` | 不下发 filter、走服务端缺省，实测返回两者全集 |
+
+```ts
+// 找这个版本下还能绑谁
+const candidates = await agent.externalAgents.list({
+    bound: 'UNBOUND',
+    versionId,          // ← 务必带上，理由见下
+    limit: 20,
+});
+
+const { bindingId } = await agent.externalAgents.bind(
+    candidates.items[0].A2AAgentId,
+    { versionId },      // ← 与查询用同一个版本
+);
+```
+
+⚠️ **务必带 `versionId`** —— 绑定按 `(AgentId, VersionId)` 存储，不传则服务端按
+初始版本判断：已绑到**其它版本**的条目会照样出现在 `UNBOUND` 结果里（总数不变），
+拿去重复 `bind()` 属于服务端未定义行为。
+
+> 服务端会**排除 Agent 自身**（即便自己已开启 A2A 并注册过，也不出现在可选列表里）。
 
 ⚠️ **`get()` 只能查到落在初始版本的绑定** —— 服务端 `DescribeExternalAgent`
 **不接受 `VersionId`**（传了报 `UnknownParameter`），固定按初始版本查。绑到其他版本的
@@ -1050,7 +1050,7 @@ NotFoundError: external agent not bound to this agent   // ResourceNotFound.Exte
 |------|------|
 | `list({ bound: 'BOUND', versionId })` | ✅ 全部为 `true` |
 | `list({ bound: 'ALL', versionId })` | 仅已绑定项为 `true`，未绑定项是 `null` |
-| `list({ bound: 'UNBOUND', ... })` / `listAvailable()` | ❌ 不回显该 key |
+| `list({ bound: 'UNBOUND', ... })` | ❌ 不回显该 key |
 | **任意视图但不传 `versionId`** | ❌ 不回显 |
 
 判断绑定状态用 `item.Bound === true`；不传 `versionId` 时这个字段完全不可用 ——
@@ -1460,7 +1460,7 @@ try {
 | `SessionInfo` | 见 §6.3 |
 | `SessionItem` | 见 §6.1 |
 | `MessageEvent` / `Message` / `ToolCall` / `TokenUsage` | 见 §6.3 |
-| `ExternalAgentInfo` | 见 §9.2 |
+| `ExternalAgentInfo` | 见 §9.1 |
 | `ConnectorItem` | 见 §10.2 |
 | `SkillItem` / `SkillCounts` | 见 §10.4 |
 | `ExpertItem` / `ExpertCounts` | 见 §10.6 |

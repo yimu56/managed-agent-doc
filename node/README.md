@@ -318,22 +318,27 @@ await agent.a2a.disable();
 
 ### A2A Outbound（调用外部 Agent）
 
-```ts
-// 租户级：发现可绑定的外部 Agent（固定查未绑定的，自动排除自身）
-// agentId 是必填位置参数：绑定状态的归属主体
-const available = await client.externalAgents.listAvailable(agentId, { offset?, limit? });
-const a2aAgentId = available.items[0].A2AAgentId;
+入口只有 `agent.externalAgents`，查询的三种视图由 `bound` 切换。
 
-// Agent 级：绑定 + 查已绑定的
-const { bindingId } = await agent.externalAgents.bind(a2aAgentId);
-await agent.externalAgents.list();          // 默认只返回已绑定项
+```ts
+// 找可以绑定的（UNBOUND 视图，服务端自动排除自身）
+// ⚠️ 务必带 versionId：绑定按 (AgentId, VersionId) 存储
+const candidates = await agent.externalAgents.list({
+    bound: 'UNBOUND',
+    versionId,
+});
+const a2aAgentId = candidates.items[0].A2AAgentId;
+
+const { bindingId } = await agent.externalAgents.bind(a2aAgentId, { versionId });
+await agent.externalAgents.list({ versionId });   // 默认 bound='BOUND'，只返回已绑定项
 await agent.externalAgents.get(a2aAgentId);
-await agent.externalAgents.unbind(bindingId);
+await agent.externalAgents.unbind(bindingId, { versionId });
 ```
 
-两个查询方法同源（都走 `DescribeExternalAgentList`），但**层级与默认 filter 相反**：
-租户级 `listAvailable()` 固定查未绑定的，Agent 级 `list()` 默认查已绑定的。
-`client` 上没有 `list()`，`agent` 上没有 `listAvailable()`。
+`bound` 三种取值：`'BOUND'`（默认，已绑定）/ `'UNBOUND'`（可绑定）/ `'ALL'`（全集）。
+
+外部 Agent 由 **Agent Registry** 注册管理 —— SDK 不提供注册与注销入口，
+只做绑定/解绑这层可逆操作。
 
 ### 内置模型
 
