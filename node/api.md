@@ -765,24 +765,13 @@ for (const e of page.items) {
 ### 多模态输入
 
 `input` 传 `ContentBlock[]` 即可在一轮对话里混合文本、图片与文件引用。
-`ContentBlock` 是 ACP 协议原生的判别联合，SDK 原样透出：
+可用的三个类型：
 
-```ts
-type ContentBlock =
-    | (TextContent & { type: 'text' })
-    | (ImageContent & { type: 'image' })
-    | (AudioContent & { type: 'audio' })
-    | (ResourceLink & { type: 'resource_link' })
-    | (EmbeddedResource & { type: 'resource' });
-```
-
-| 子类 | 关键字段 | 服务端支持 |
-|------|---------|------|
-| `text` | `text: string` | ✅ |
-| `image` | `data: string`（base64，**不带 `data:` 前缀**）、`mimeType: string`、`uri?: string` | ✅ |
-| `resource_link` | `uri: string`、`name: string`、`mimeType?`、`size?`、`title?` | ✅ 仅公网 http(s) URL |
-| `resource` | `uri: string`、`resource: EmbeddedResourceResource` | ❌ 内容被静默丢弃 |
-| `audio` | `data: string`（base64）、`mimeType: string` | ❌ 被丢弃 |
+| 子类 | 关键字段 |
+|------|---------|
+| `text` | `text: string` |
+| `image` | `data: string`（base64，**不带 `data:` 前缀**）、`mimeType: string`、`uri?: string` |
+| `resource_link` | `uri: string`（仅公网 http(s)）、`name: string`、`mimeType?`、`size?`、`title?` |
 
 发图片：
 
@@ -820,8 +809,7 @@ await session.prompt([
   它是**指针**语义，不是内容载体。
 - **单文件上限 100 MiB。**
 
-> 没有「向沙箱上传文件」的接口。`resource` 与 `audio` 协议上存在但服务端不处理，
-> 内容被静默丢弃且 `stopReason` 仍是 `end_turn` —— 别用这两个类型传内容。
+> 没有「向沙箱上传文件」的接口，文件内容只能走上面两种方式传。
 
 **模型绑在版本上。** 只把 `model` 传给 `agents.create()` 不生效，沙箱仍用服务端默认模型。
 要用指定模型必须在 `versions.create({ model })` 上传，再用该版本建会话。
@@ -1484,7 +1472,7 @@ try {
 | `RoutingItem` | `VersionId`（string）`Weight`（number） |
 | `PromptResponse` | 仅 `stopReason`（数据面 camelCase） |
 | `SessionNotification` | `{ sessionId, update, _meta? }`（数据面 camelCase） |
-| `ContentBlock` | `TextContent` / `ImageContent` / `AudioContent` / `ResourceLink` / `EmbeddedResource` 的联合 |
+| `ContentBlock` | `TextContent` / `ImageContent` / `ResourceLink` 的联合，见 §7 |
 
 两个易错点：
 

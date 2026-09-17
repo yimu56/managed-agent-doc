@@ -718,15 +718,14 @@ print("".join(text), res.stop_reason)
 
 ### 多模态输入
 
-`input` 传 block 列表即可在一轮对话里混合文本、图片与文件引用。block 是 ACP 协议原生的判别联合，可以传 `dict`，也可以传 `acp.schema` 里的 Pydantic 模型：
+`input` 传 block 列表即可在一轮对话里混合文本、图片与文件引用。block 可以传 `dict`，
+也可以传 `acp.schema` 里的 Pydantic 模型。可用的三个类型：
 
-| 子类 | 关键字段 | 服务端支持 |
-|------|---------|------|
-| `text` | `text: str` | ✅ |
-| `image` | `data: str`（base64，**不带 `data:` 前缀**）、`mime_type: str`、`uri: str \| None` | ✅ |
-| `resource_link` | `uri: str`、`name: str`、`mime_type` / `size` / `title` 可选 | ✅ 仅公网 http(s) URL |
-| `resource` | `uri: str`、`resource`（含内容本体） | ❌ 内容被静默丢弃 |
-| `audio` | `data: str`（base64）、`mime_type: str` | ❌ 被丢弃 |
+| 子类 | 关键字段 |
+|------|---------|
+| `text` | `text: str` |
+| `image` | `data: str`（base64，**不带 `data:` 前缀**）、`mime_type: str`、`uri: str \| None` |
+| `resource_link` | `uri: str`（仅公网 http(s)）、`name: str`、`mime_type` / `size` / `title` 可选 |
 
 > 传裸 `dict` 时 `mime_type` 与 `mimeType` **两种 key 都可用**
 > —— 官方 `acp` 包的 Pydantic 模型字段名是 `mime_type`、别名是 `mimeType`，两者都接受。
@@ -775,8 +774,7 @@ await session.prompt([
   它是**指针**语义，不是内容载体。
 - **单文件上限 100 MiB。**
 
-> 没有「向沙箱上传文件」的接口。`resource` 与 `audio` 协议上存在但服务端不处理，
-> 内容被静默丢弃且 `stop_reason` 仍是 `end_turn` —— 别用这两个类型传内容。
+> 没有「向沙箱上传文件」的接口，文件内容只能走上面两种方式传。
 
 **模型绑在版本上。** 只把 `model` 传给 `agents.create()` 不生效，沙箱仍用服务端默认模型。
 要用指定模型必须在 `versions.create(CreateVersionOpts(model=...))` 上传，再用该版本建会话。
