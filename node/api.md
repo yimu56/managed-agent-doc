@@ -102,9 +102,6 @@ interface Page<T> {
 `limit` 默认 20，**全部列表方法统一上限 100**（导出常量 `MAX_PAGE_LIMIT`）。
 超限抛 `ValidationError`，不发请求。
 
-各域服务端上限并不一致（一部分是 200，builtin 与 Tracing 域是 100），SDK 对外
-收敛到最小的那个 —— 调用方不必记住哪个域是多少，同一个翻页步长在所有列表方法上通用。
-
 ### 排序
 
 `agents.list()` / `sessions.list()` 支持排序，两者的 `sortBy` 取值不同源：
@@ -735,7 +732,7 @@ for (const e of page.items) {
 
 ## 7. 对话（数据面）
 
-数据面走 ACP 协议。建连、换票、重连、断点续传都由 SDK 处理，调用方只需 `connect()` → `prompt()`。
+数据面走 ACP 协议，调用顺序是 `connect()` → `prompt()`。
 
 一条约束：**接入点地址不得自行拼接** —— 用 `session.snapshot.EndpointSet` 里服务端下发的
 `Url`（多地域与私有化部署由服务端决定）。快照里 `EndpointSet` 为空时 `connect()` 抛
@@ -1153,20 +1150,18 @@ const agent = await client.agents.create({
 });
 ```
 
-### 10.1 分页口径的差异
+### 10.1 分页上限与约束
 
-服务端三个 Action 的分页方式不统一，SDK 对外**统一成 `offset` / `limit`**：
+三类资源都用 `offset` / `limit`，但上限与约束不同：
 
-| 资源 | 服务端入参 | 上限 | SDK 处理 |
-|---|---|---|---|
-| 技能 / 专家 | `Offset` / `Limit` | **200** | 原样透传 |
-| 连接器 | `PageNumber` / `PageSize`（1 基准） | **100** | 内部换算成页码 |
+| 资源 | 上限 | 常量 |
+|---|---|---|
+| 技能 / 专家 | **200** | `MAX_CATALOG_PAGE_LIMIT` |
+| 连接器 | **100** | `MAX_CONNECTOR_PAGE_LIMIT` |
 
-连接器域没有偏移量入参，因此 **`offset` 必须是 `limit` 的整数倍**，否则
-抛 `ValidationError`（页码表达不了非页边界的偏移，不静默
-取到邻近的一页）。
+超限抛 `ValidationError`。
 
-上限：`MAX_CATALOG_PAGE_LIMIT`（200）/ `MAX_CONNECTOR_PAGE_LIMIT`（100），超限抛 `ValidationError`。
+连接器域额外要求 **`offset` 必须是 `limit` 的整数倍**，否则抛 `ValidationError`。
 
 ### 10.2 `client.connectors.list(opts?)`
 
