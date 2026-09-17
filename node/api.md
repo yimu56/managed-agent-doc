@@ -951,14 +951,16 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 
 让自己的 Agent 调用外部 A2A Agent。
 
+> **外部 Agent 从哪来** —— 它们由 **Agent Registry** 注册与管理，SDK 不提供注册入口
+> （控制台同样不提供）。SDK 负责的是「把已注册的外部 Agent 绑到自己的 Agent 上」这层。
+> 因此 `listAvailable()` 列出的是**企业内已注册**的 A2A Agent；新接入的外部 Agent
+> 若不在列表里，说明它还没在 Registry 注册完成。
+>
+> 对应地，SDK **不暴露注销**（`UnregisterExternalAgent`）：注销是租户级破坏性操作，
+> 会连带删除该租户下**所有** Agent 对它的绑定且不可逆。既然注册不归 SDK 管，
+> 就不该给出一个无法自行恢复的注销。要注销请到 Agent Registry 操作。
+
 ### 9.1 租户级：`client.externalAgents`
-
-#### `unregister(a2aAgentId, opts?)`
-
-**入参**：`a2aAgentId: string`、`opts?: RequestOpts`
-**出参**：`Promise<void>`
-
-> ⚠️ **会连带删除该 Agent 的所有绑定关系**。重复注销抛 `NotFoundError`。
 
 #### `listAvailable(agentId, opts?)`
 
