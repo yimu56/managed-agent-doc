@@ -226,15 +226,6 @@ res.get("stopReason")    # ❌ AttributeError
 
 签名、`{"Response": {...}}` 信封拆解、`Response.Error` → 异常均由官方 SDK 承担，两端一致。
 
-Python 侧额外做了一层 ACP 上游兼容（`acp/compat.py`），两件事：
-
-1. **放宽必填字段** —— 上游用 pydantic 严格校验，而服务端 `usage` 不返回协议声明为必填的
-   `totalTokens`。TypeScript 无运行时校验故不受影响，Python 会硬失败。补丁**只放宽已确认缺失的字段**，其余仍受校验。服务端补齐后可移除。
-2. **过滤通知噪音** —— 服务端下发的 `session_end` / `session_end_turn` 不在上游联合类型里，
-   上游会对每条打一行 ERROR。**两侧都收不到这两个通知**（Node 的 acp 0.25.1 schema 同样
-   不含 `session_end`），不影响功能，Node 侧也做了同样的日志过滤。真实错误（含你自己
-   listener 抛的异常）一律保留。
-
 ---
 
 ## 4. ManagedAgentClient
@@ -273,22 +264,11 @@ Python 侧额外做了一层 ACP 上游兼容（`acp/compat.py`），两件事�
 
 ## 4.0 `client.models` —— 平台内置模型查询
 
-**先查可用模型，再创建 Agent，不要盲填字符串。**
-
-`model` 字段是**自由字符串，控制面不做任何校验**。这意味着：
-
-```python
-# ❌ 危险：控制面接受，但 'deepseek-v3-typo' 根本不存在。
-#    Agent 能建成、版本能发，直到对话时才报错 —— 且错误在数据面，
-#    与控制面调用栈完全脱节，排查困难。
-await client.agents.create(CreateAgentOpts(agent_name="x", model="deepseek-v3-typo"))
-```
-
-控制面/数据面校验分离是已知行为（见 #100478）：创建时不拦，对话时才发现模型不受支持。
-**唯一的防御是先查可用列表**，从 `ModelId` 里选：
+`model` 字段是**自由字符串，创建时不校验**。填了不存在的模型，Agent 仍能建成，
+直到对话时才报错。**`model` 建议从 `models.list()` 的 `ModelId` 里取**：
 
 ```python
-# ✅ 正确：先查，过滤 ENABLED，取 ModelId
+# ✅ 先查，过滤 ENABLED，取 ModelId
 page = await client.models.list()
 enabled = [m for m in page.items if m.get("Status") == "ENABLED"]
 

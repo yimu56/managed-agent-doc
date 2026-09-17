@@ -191,22 +191,11 @@ interface Filter {
 
 ### 4.0 `client.models` —— 平台内置模型查询
 
-**先查可用模型，再创建 Agent，不要盲填字符串。**
-
-`model` 字段是**自由字符串，控制面不做任何校验**。这意味着：
-
-```ts
-// ❌ 危险：控制面接受，但 'deepseek-v3-typo' 根本不存在。
-//    Agent 能建成、版本能发，直到对话时才报错 —— 且错误在数据面，
-//    与控制面调用栈完全脱节，排查困难。
-await client.agents.create({ agentName: 'x', model: 'deepseek-v3-typo', ... });
-```
-
-控制面/数据面校验分离是已知行为（见 #100478）：创建时不拦，对话时才发现模型不受支持。
-**唯一的防御是先查可用列表**，从 `ModelId` 里选：
+`model` 字段是**自由字符串，创建时不校验**。填了不存在的模型，Agent 仍能建成，
+直到对话时才报错。**`model` 建议从 `models.list()` 的 `ModelId` 里取**：
 
 ```ts
-// ✅ 正确：先查，过滤 ENABLED，取 ModelId
+// ✅ 先查，过滤 ENABLED，取 ModelId
 const { items } = await client.models.list();
 const enabled = items.filter(m => m.Status === 'ENABLED');
 
