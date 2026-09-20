@@ -5,11 +5,11 @@
 控制面走腾讯云 API（TC3 签名），数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
 
 ```bash
-npm i @tencent-ai/managed-agent-sdk @agentclientprotocol/sdk
+npm i @tencent-ai/managed-agent-sdk
 ```
 
-> **Node.js 18+**。控制面依赖 `tencentcloud-sdk-nodejs-common`（Node-only），不支持浏览器。
-> `@agentclientprotocol/sdk` 是 peer 依赖，需一并安装。
+> **Node.js 20.19+**。控制面依赖 `tencentcloud-sdk-nodejs-common`（Node-only），不支持浏览器。
+> 数据面依赖 ESM-only 的 `@agentclientprotocol/sdk`，它是普通依赖，随本包自动安装。
 
 ## 凭证
 

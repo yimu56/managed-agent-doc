@@ -1,7 +1,7 @@
 # Managed Agent SDK — API 参考
 
 包名：`@tencent-ai/managed-agent-sdk`
-运行环境：**Node.js 18+**
+运行环境：**Node.js 20.19+**
 
 控制面走腾讯云 API，数据面走 ACP 协议。
 

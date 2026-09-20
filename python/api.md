@@ -242,7 +242,8 @@ res.get("stopReason")    # ❌ AttributeError
 | `api_version` | `str` | `"2026-07-09"` | 云 API 版本号 |
 | `timeout` | `int` | `30000` | 单请求超时（毫秒） |
 | `language` | `"zh-CN" \| "en-US"` | `"zh-CN"` | 服务端错误信息语言 |
-| `proxy` | `str \| None` | — | HTTP 代理 |
+| `proxy` | `str \| None` | — | HTTP 代理（**控制面**） |
+| `transport` | `httpx.AsyncBaseTransport \| None` | — | 替换**数据面**的 HTTP 传输层（链路追踪 / 代理 / 测试替身）；对应 Node 侧的 `ClientOpts.fetch` |
 | `logger` | `Logger \| None` | — | 兼容 `logging.Logger` |
 | `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"\|None` | `"off"` | `debug` 输出已脱敏的请求参数；`None` 等价 `"off"` |
 
