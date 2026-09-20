@@ -135,19 +135,19 @@ agent = await client.agents.create(
 `source` 入参是**数据通路判别而非筛选条件**，必填。注意专家侧只认
 `BUILTIN` / `CUSTOM`，**没有 `AUTHORIZED`**（与技能不同），传了会被服务端拒。
 
-**改绑定前必须先摘网关条目**，否则解绑永远不生效 —— 服务端对 `mcp_servers`
-按条目名 upsert 且不 prune：
+**改绑定直接传最终集合**，服务端按它做全量覆盖：
 
 ```python
-res = strip_gateway_mcp_servers(version.snapshot.get("Manifest") or "{}")
-res.manifest["system_prompt"] = "改点东西"
+mft = version.manifest_dict()
+mft["system_prompt"] = "改点东西"
 await version.update(
-    UpdateVersionOpts(manifest=res.manifest, connector_ids=["conn-1"])
-)
-# res.stripped 就是原先绑了哪些连接器（GatewayMcpEntry 列表）
+    UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"])
+)   # 其余连接器自动解绑
+await version.update(UpdateVersionOpts(connector_ids=[]))   # 解绑全部
 ```
 
-只想知道当前绑了哪些用 `bound_connector_slugs()`。
+回传 manifest 时不需要为连接器做任何处理 —— 服务端只收敛网关形态的连接器条目，
+自己声明的直连 MCP 与 A2A 出站条目 `a2a-agents` 原样保留。
 
 ⚠️ 服务端**不校验** skill / expert ID 的存在性。填了不存在的 ID 依然创建成功，
 但该能力运行期静默缺失，只能在对话时发现 —— ID 建议直接取自 `list()` 的返回。

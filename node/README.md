@@ -290,9 +290,8 @@ const manifest = new ManifestBuilder()
 有两类配置**不由 builder 承载**，写在 manifest 里会与服务端写入重复：
 
 - **MCP** —— 走 `agents.create({ connectorIds })` 或 `version.update({ connectorIds })`，
-  服务端把每个连接器物化成一条 `mcp_servers` 网关条目。
-  ⚠️ 改绑定前要先用 `stripGatewayMcpServers()` 把回读到的网关条目摘掉，
-  否则**解绑不生效**（服务端 upsert 不 prune）
+  服务端把每个连接器物化成一条 `mcp_servers` 网关条目。`connectorIds` 是最终要绑的
+  完整集合，解绑直接从列表里去掉即可
 - **A2A Inbound 技能** —— 走 `agent.a2a.enable({ skills })`，服务端在处理该 Action 时
   回写 manifest 的 `a2a.skills`
 
@@ -383,16 +382,17 @@ const agent = await client.agents.create({
 `source` 入参是**数据通路判别而非筛选条件**，必填。注意专家侧只认
 `BUILTIN` / `CUSTOM`，**没有 `AUTHORIZED`**（与技能不同），传了会被服务端拒。
 
-**改绑定前必须先摘网关条目**，否则解绑永远不生效：
+**改绑定直接传最终集合**，服务端按它做全量覆盖：
 
 ```ts
-const { manifest, stripped } = stripGatewayMcpServers(String(v.snapshot.Manifest));
+const manifest = JSON.parse(String(v.snapshot.Manifest));
 manifest.system_prompt = '改点东西';
-await v.update({ manifest, connectorIds: ['conn-1'] });  // stripped = 原先绑了哪些
+await v.update({ manifest, connectorIds: ['conn-1'] });  // 其余连接器自动解绑
+await v.update({ connectorIds: [] });                    // 解绑全部
 ```
 
-服务端对 `mcp_servers` 按条目名 **upsert 且不 prune** —— 「读回 → 改 → 原样回传」
-这条最自然的路子会让旧条目永远残留。只想知道当前绑了哪些用 `boundConnectorSlugs()`。
+回传 manifest 时不需要为连接器做任何处理 —— 服务端只收敛网关形态的连接器条目，
+自己声明的直连 MCP 与 A2A 出站条目 `a2a-agents` 原样保留。
 
 ⚠️ 服务端**不校验** skill / expert ID 的存在性（`builtin` / `custom` 不查库，
 `authorized` 查不到也只 Warn）。填了不存在的 ID 依然创建成功，但该能力运行期静默缺失，

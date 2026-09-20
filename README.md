@@ -56,7 +56,7 @@ SDK 覆盖 Agent 生命周期与对话：
 | 技能 | `client.skills.list()` | `ManifestBuilder.skills()` | manifest 的 `skills` |
 | 专家 | `client.experts.list()` | `ManifestBuilder.experts()` | manifest 的 `experts` |
 
-连接器只把 ID 交给服务端，由它查网关地址后物化，**调用方自己往 manifest 里写 `mcp_servers` 会与之重复**。改动已有绑定前必须先用 `stripGatewayMcpServers()` 摘掉回读到的网关条目，否则解绑不生效（服务端按条目名 upsert，不做 prune）。
+连接器只把 ID 交给服务端，由它查网关地址后物化，**调用方自己往 manifest 里写 `mcp_servers` 会与之重复**。该入参是最终要绑的完整集合，服务端按它做全量覆盖 —— 解绑直接从列表里去掉即可，传空数组解绑全部。
 
 以下域不在 SDK 范围内，请用控制台或直接调云 API：Skill / Expert / Connector 的**创建与编辑**、ScheduledTask 定时任务、ChannelBinding、Monitor 监控、Entitlement 权益。
 

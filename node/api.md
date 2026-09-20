@@ -255,7 +255,7 @@ const agent = await client.agents.create({
 | `manifest` | `Record<string, unknown> \| string` | | 对象会自动序列化；推荐用 `ManifestBuilder` |
 | `description` | `string` | | |
 | `avatarUrl` | `string` | | 头像 URL |
-| `connectorIds` | `string[]` | | 绑定的连接器 ID；服务端据此在 `default` 版本的 manifest 里写入 `mcp_servers` 条目，因此 `manifest` 里不应自带这些条目。⚠️ **必须同时提供非空 `manifest`** —— 为空时服务端会静默丢弃连接器且仍返回成功，故 SDK 要求两者同传，否则抛 `ValidationError` |
+| `connectorIds` | `string[]` | | 绑定的连接器 ID；服务端据此在 `default` 版本的 manifest 里写入 `mcp_servers` 条目，因此 `manifest` 里不应自带这些条目。⚠️ **非空时必须同时提供 `manifest`** —— 缺 manifest 服务端返回 `InvalidParameter`，SDK 本地提前拦截抛 `ValidationError` |
 | `accountId` | `string` | | 绑定的 OneID 企业账号 ID。**创建时确定、之后不可变**（服务端无换绑接口）；必须是当前 Uin 在企业授权表中已授权的租户 |
 
 **出参**：`Promise<Agent>`
@@ -493,16 +493,19 @@ for (;;) {
 | `model` | `string`（同 §4.0 取 `ModelId`） |
 | `manifest` | `Record<string, unknown> \| string` |
 | `description` | `string` |
-| `connectorIds` | `string[]`（服务端据此写入 manifest 的 `mcp_servers`；空数组等同省略）|
+| `connectorIds` | `string[]`（该版本最终要绑的完整集合，见下）|
 
-⚠️ `connectorIds` 有两条容易踩的约束：
+`connectorIds` 是**三态**语义：
 
-1. **不能单独传** —— 服务端的「至少一个可更新字段」校验**不把它算进去**，只传它会
-   收到 `InvalidParameter.NoUpdatableField`。必须与 `manifest`（推荐）/ `model` /
-   `description` 之一同传，否则抛 `ValidationError`。
-2. **只增不删** —— 回传时服务端只新增/覆盖，**不会**删除「本次没
-   出现但 manifest 里还留着」的旧条目。所以**解绑连接器不能靠从列表里去掉**，
-   得同时传 `manifest` 且其中不再含该网关条目。
+| 传值 | 含义 |
+|---|---|
+| 省略 | 本次不改动连接器绑定 |
+| `[]` | **解绑全部** |
+| `['conn-1']` | 最终只绑 `conn-1`，其余一律解绑 |
+
+服务端按本列表做全量覆盖，会移除本次未出现的网关条目 —— **解绑直接从列表里
+去掉即可**，不需要自己改 manifest。用户手写的直连 MCP、A2A 出站条目
+`a2a-agents` 不在覆盖范围内，回传 manifest 时原样保留。
 
 **出参**：`Promise<VersionInfo>`
 
@@ -1241,50 +1244,35 @@ const agent = await client.agents.create({
 等价于自己追加 `filters: [{ name: 'Status', values: ['ACTIVE'] }]`。
 `DISABLED` 的连接器绑上去不生效，绝大多数场景要的是这个。
 
-### 10.3.1 `stripGatewayMcpServers(manifest)` —— 改绑定前必须先摘条目
+### 10.3.1 改连接器绑定
 
-**不用它就无法解绑连接器。**
-
-回传 manifest 时，服务端只新增/覆盖 `connectorIds` 里出现的条目，**不会删除**
-manifest 里残留的旧条目。所以「读回 → 改 → 原样回传」会让解绑静默失效：
+`connectorIds` 是该版本最终要绑的完整集合，服务端按它做全量覆盖：
 
 ```ts
-// ❌ conn-2 的条目被原样回传，服务端不删它 —— 解绑失败且无报错
+// 当前绑了 conn-1 / conn-2，只想留 conn-1
+await v.update({ connectorIds: ['conn-1'] });
+
+// 解绑全部
+await v.update({ connectorIds: [] });
+
+// 只改别的、不动连接器绑定 —— 省略即可
+await v.update({ model: 'm-2' });
+```
+
+回传 manifest 时**不需要**为连接器做任何处理：
+
+```ts
 const v = await agent.versions.get(versionId);
 const manifest = JSON.parse(String(v.snapshot.Manifest));
 manifest.system_prompt = '改点东西';
 await v.update({ manifest, connectorIds: ['conn-1'] });
-
-// ✅ 先摘掉全部网关条目，再由 connectorIds 声明最终要绑的
-import { stripGatewayMcpServers } from '@tencent-ai/managed-agent-sdk';
-
-const { manifest, stripped } = stripGatewayMcpServers(String(v.snapshot.Manifest));
-manifest.system_prompt = '改点东西';
-await v.update({ manifest, connectorIds: ['conn-1'] });
 ```
 
-**入参**：manifest 对象或 JSON 字符串（回读到的 `Manifest` 是字符串）
+服务端只收敛网关形态的连接器条目。自己声明的直连 MCP、A2A 出站条目
+`a2a-agents`、形状异常的条目一律原样保留。
 
-**出参** `StripGatewayMcpResult`：
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `manifest` | `Record<string, unknown>` | 摘除后的 manifest（**新对象**，入参不被修改），可安全回传 |
-| `stripped` | `GatewayMcpEntry[]` | 被摘掉的条目 = 当前绑了哪些连接器 |
-
-`GatewayMcpEntry`：`name`（= `ConnectorSlug`）/ `url` / `connectorKey`。
-
-想保留某个连接器，就把它的 `name` 反查成 `ConnectorId` 放进 `connectorIds`；
-想解绑就不放 —— **摘掉 + 不回传**，才算真的解绑。
-
-只摘连接器产生的条目。自己声明的直连 MCP、A2A 出站条目 `a2a-agents`、形状异常的条目
-一律原样保留。
-
-### 10.3.2 `boundConnectorSlugs(manifest)`
-
-只想知道「当前绑了哪些」时用它，等价于
-`stripGatewayMcpServers(m).stripped.map((e) => e.name)`。返回 slug 列表
-（即 `ConnectorSlug`），可用 `client.connectors.list()` 反查成 `ConnectorId`。
+想知道「当前绑了哪些」，读 manifest 的 `mcp_servers`：网关条目的 `name`
+即连接器的 `ConnectorSlug`，可用 `client.connectors.list()` 反查成 `ConnectorId`。
 
 ### 10.4 `client.skills.list(source, opts?)`
 
@@ -1615,5 +1603,3 @@ ManifestBuilder 相关：`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRef
 | 函数 | 用途 |
 |------|------|
 | `isBound(item)` | 把三态 `Bound` 收敛成布尔，见 §9.1 |
-| `stripGatewayMcpServers(manifest)` | 改连接器绑定前摘掉服务端物化的网关条目，见 §10.3.1 |
-| `boundConnectorSlugs(manifest)` | 读出 manifest 里已绑定的连接器 slug，见 §10.3.2 |
