@@ -1128,24 +1128,17 @@ agent = await client.agents.create(
 )
 ```
 
-### 11.1 分页上限与约束
-
-三类资源都用 `offset` / `limit`，但上限与约束不同：
-
-| 资源 | 上限 | 常量 |
-|---|---|---|
-| 技能 / 专家 | **200** | `MAX_CATALOG_PAGE_LIMIT` |
-| 连接器 | **100** | `MAX_CONNECTOR_PAGE_LIMIT` |
-
-超限抛 `ValidationError`。
-
-连接器域额外要求 **`offset` 必须是 `limit` 的整数倍**，否则抛 `ValidationError`。
-
-### 11.2 `client.connectors.list(opts=None)`
+### 11.1 `client.connectors.list(opts=None)`
 
 `DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
 
 **入参** `ListConnectorsOpts`（继承 `PageOpts`）：`offset` / `limit` / `filters`
+
+⚠️ **`offset` 必须是 `limit` 的整数倍**，否则抛 `ValidationError`。服务端虽然
+接受 `offset`，但存储层按页取数，非页边界的偏移会被**静默下调到页首**——
+`offset=1, limit=2` 拿到的是第 0、1 条，与 `offset=0` 完全相同且不报错。
+按原步长翻页时这会造成重复读且毫无征兆，所以 SDK 本地拦掉。
+省略 `limit` 时按服务端默认的 20 校验边界。
 
 可用 filter 名：
 
@@ -1175,12 +1168,12 @@ agent = await client.agents.create(
 | `Status` | `ACTIVE` / `DISABLED` |
 | `CreatorId` / `CreatedTime` / `ModifiedTime` | |
 
-### 11.3 `client.connectors.list_active(opts=None)`
+### 11.2 `client.connectors.list_active(opts=None)`
 
 等价于自己追加 `Filter(name="Status", values=["ACTIVE"])`。
 `DISABLED` 的连接器绑上去不生效，绝大多数场景要的是这个。
 
-### 11.3.1 改连接器绑定
+### 11.3 改连接器绑定
 
 `connector_ids` 是该版本最终要绑的完整集合，服务端按它做全量覆盖：
 
@@ -1418,9 +1411,9 @@ client = ManagedAgentClient(ClientOpts(
 | `ExternalAgentInfo` / `A2ASkillItem` | 见 §10.1 |
 | `A2AConfig` | 见 §9 |
 | `BuiltinModel` | 见 §4.0 |
-| `ConnectorItem` | 见 §11.2 |
-| `SkillItem` / `SkillCounts` | 见 §11.4 |
-| `ExpertItem` / `ExpertCounts` | 见 §11.6 |
+| `ConnectorItem` | 见 §11.1 |
+| `SkillItem` / `SkillCounts` | 见 §11.3 |
+| `ExpertItem` / `ExpertCounts` | 见 §11.5 |
 | `RoutingItem` | `VersionId`（str）`Weight`（float） |
 
 两个易错点：
@@ -1479,8 +1472,6 @@ client = ManagedAgentClient(ClientOpts(
 | `DEFAULT_REGION` | `"ap-beijing"` |
 | `DEFAULT_TIMEOUT_MS` | `30000` |
 | `MAX_PAGE_LIMIT` | `100`（agent / version / session / model 等域） |
-| `MAX_CATALOG_PAGE_LIMIT` | `200`（技能 / 专家域，服务端上限更宽） |
-| `MAX_CONNECTOR_PAGE_LIMIT` | `100`（连接器域） |
 | `MANIFEST_VERSION` | `"2.0"` |
 
 ### 工具函数

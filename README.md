@@ -15,7 +15,7 @@
 
 | 语言 | 版本 |
 |---|---|
-| Node.js | 18+ |
+| Node.js | 20.19+ |
 | Python | 3.10 ~ 3.14 |
 
 Node 侧控制面依赖 `tencentcloud-sdk-nodejs-common`，产物是 Node-only，不支持浏览器。
