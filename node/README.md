@@ -263,7 +263,6 @@ DescribeUserAccessToken（云 API）
 
 ACP 建连：{EndpointSet[0].Url}/v1/agents/acp
     Authorization: Bearer <oneid-token>
-    X-Auth-Method: oneid
     X-Agent-Session-Id: <sessionId>
 ```
 

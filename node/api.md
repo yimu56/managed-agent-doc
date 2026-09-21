@@ -102,6 +102,18 @@ interface Page<T> {
 `limit` 默认 20，**全部列表方法统一上限 100**（导出常量 `MAX_PAGE_LIMIT`）。
 超限抛 `ValidationError`，不发请求。
 
+⚠️ **`offset` 必须是 `limit` 的整数倍**，即落在页边界上，否则抛
+`ValidationError`：
+
+```ts
+await client.agents.list({ offset: 30, limit: 20 }); // 抛 ValidationError
+await client.agents.list({ offset: 40, limit: 20 }); // 正常
+```
+
+服务端对非页边界的偏移返回错误，SDK 提前拦掉，省一次必然失败的往返。
+省略 `limit` 时按默认的 20 校验边界。按 `MAX_PAGE_LIMIT` 等固定步长翻页
+天然满足该约束。
+
 ### 排序
 
 `agents.list()` / `sessions.list()` 支持排序，两者的 `sortBy` 取值不同源：
@@ -900,7 +912,9 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `current_mode_update` | 当前模式变化 |
 | `config_option_update` | 配置项变化 |
 | `session_info_update` | 会话信息变化 |
-| `usage_update` | token 用量更新 |
+
+> ACP 协议还定义了 `usage_update`（token 用量更新），但服务端**实测从不下发**，
+> 不要依赖它。要读用量见 [§6.3 读 token 用量](#sessionmessagesopts)。
 
 订阅者抛异常不影响其他订阅者。
 
@@ -1197,12 +1211,6 @@ const agent = await client.agents.create({
 `DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
 
 **入参** `ListConnectorsOpts`：`offset` / `limit` / `filters` + `RequestOpts`
-
-⚠️ **`offset` 必须是 `limit` 的整数倍**，否则抛 `ValidationError`。服务端虽然
-接受 `offset`，但存储层按页取数，非页边界的偏移会被**静默下调到页首**——
-`offset: 1, limit: 2` 拿到的是第 0、1 条，与 `offset: 0` 完全相同且不报错。
-按原步长翻页时这会造成重复读且毫无征兆，所以 SDK 本地拦掉。
-省略 `limit` 时按服务端默认的 20 校验边界。
 
 可用 filter 名：
 

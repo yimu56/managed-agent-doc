@@ -119,6 +119,18 @@ for a in page: ...     # 可直接迭代
 `limit` 默认 20，**全部列表方法统一上限 100**（导出常量 `MAX_PAGE_LIMIT`）。
 超限抛 `ValidationError`，不发请求。
 
+⚠️ **`offset` 必须是 `limit` 的整数倍**，即落在页边界上，否则抛
+`ValidationError`：
+
+```python
+await client.agents.list(PageOpts(offset=30, limit=20))  # ValidationError
+await client.agents.list(PageOpts(offset=40, limit=20))  # 正常
+```
+
+服务端对非页边界的偏移返回错误，SDK 提前拦掉，省一次必然失败的往返。
+省略 `limit` 时按默认的 20 校验边界。按 `MAX_PAGE_LIMIT` 等固定步长翻页
+天然满足该约束。
+
 ### 排序
 
 `client.agents.list()` 与 `client.sessions.list()` /
@@ -757,7 +769,10 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `opts.on_chunk` | `Callable` | 流式增量回调 |
 | `opts.cancel_event` | `asyncio.Event` | 置位时向服务端发取消 |
 
-**出参**：`PromptResponse`（来自 `acp.schema`），字段 `stop_reason`。
+**出参**：`PromptResponse`（`managed_agent_sdk.acp_types`），**只有** `stop_reason`。
+
+> 这是 SDK 收窄过的类型，不是上游 `acp.schema.PromptResponse`。上游那个还带
+> `usage` / `_meta`，但服务端实测恒为 `None` —— 透出去会让人以为能从这里读用量。
 
 > **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离，要拼接文本请用 `on_chunk` 或 `subscribe`。
 
@@ -866,7 +881,9 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 | `current_mode_update` | 当前模式变化 |
 | `config_option_update` | 配置项变化 |
 | `session_info_update` | 会话信息变化 |
-| `usage_update` | token 用量更新 |
+
+> ACP 协议还定义了 `usage_update`（token 用量更新），但服务端**实测从不下发**，
+> 不要依赖它。要读用量见 [§7.3 读 token 用量](#读-token-用量)。
 
 ### `session.cancel()`
 
@@ -1133,12 +1150,6 @@ agent = await client.agents.create(
 `DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
 
 **入参** `ListConnectorsOpts`（继承 `PageOpts`）：`offset` / `limit` / `filters`
-
-⚠️ **`offset` 必须是 `limit` 的整数倍**，否则抛 `ValidationError`。服务端虽然
-接受 `offset`，但存储层按页取数，非页边界的偏移会被**静默下调到页首**——
-`offset=1, limit=2` 拿到的是第 0、1 条，与 `offset=0` 完全相同且不报错。
-按原步长翻页时这会造成重复读且毫无征兆，所以 SDK 本地拦掉。
-省略 `limit` 时按服务端默认的 20 校验边界。
 
 可用 filter 名：
 
