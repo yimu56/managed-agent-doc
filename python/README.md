@@ -12,6 +12,8 @@ pip install managed-agent-sdk
 
 要求 Python 3.10 ~ 3.14。
 
+想先看能跑的完整代码：[**入门示例**](../example/README.md)（`example/python/main.py`）。
+
 ## 凭证
 
 从环境变量读取，或在构造时显式传入：

@@ -1,0 +1,16 @@
+{
+  "name": "managed-agent-sdk-example",
+  "version": "1.0.0",
+  "private": true,
+  "description": "腾讯云托管 Agent SDK 入门示例",
+  "type": "module",
+  "scripts": {
+    "start": "node main.mjs"
+  },
+  "dependencies": {
+    "@tencent-ai/managed-agent-sdk": "^0.0.2"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

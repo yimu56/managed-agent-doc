@@ -1,0 +1,104 @@
+# 入门示例
+
+一个能直接跑起来的完整流程，两种语言同构实现。
+
+```
+example/
+├── node/      main.mjs        + package.json
+└── python/    main.py         + requirements.txt
+```
+
+## 跑起来
+
+需要一对腾讯云子账号密钥，且该子账号已绑定企业身份（SDK 用它换 OneID 票据）。
+
+```bash
+export TENCENTCLOUD_SECRET_ID=AKID...
+export TENCENTCLOUD_SECRET_KEY=...
+```
+
+**Node**（需要 Node ≥ 20.19）：
+
+```bash
+cd node && npm install && node main.mjs
+```
+
+**Python**（需要 Python ≥ 3.10）：
+
+```bash
+cd python && pip install -r requirements.txt && python main.py
+```
+
+## ⚠️ 会产生费用
+
+第 ④ 步的 `sessions.create()` 会拉起**真实沙箱**，`prompt()` 会消耗 token。
+
+**服务端没有单独的会话销毁接口** —— 会话只能靠删 Agent 级联回收。示例把
+`agent.delete()` 放在 `finally` 里，中途任何一步抛错都会清理干净；但如果你
+**Ctrl-C 强制中断**，那个沙箱会留下来继续计费，需要手动删掉打印出的 AgentId：
+
+```js
+await client.agents.get('<AgentId>').then((a) => a.delete());
+```
+
+## 示例做了什么
+
+| 步骤 | 内容 | 有无副作用 |
+|------|------|-----------|
+| ① 探索 | 列模型、技能、专家、连接器、已有 Agent | 只读，免费 |
+| ② 创建 | `ManifestBuilder` 构造能力清单 → 建 Agent | 建一个 Agent |
+| ③ 版本 | 列版本、建新版本、从版本派生、回读详情 | 建两个版本 |
+| ④ 对话 | 建会话 → 建连 → 订阅 → 流式对话 → 查用量 | **拉起沙箱 + 消耗 token** |
+| ⑤ 运维 | 改元信息、读 A2A 配置、查外部绑定、查会话 | 改一次描述 |
+| ⑥ 清理 | 删 Agent（级联删版本与会话） | 删掉 ② 建的全部资源 |
+
+共约 30 个 API 调用点。
+
+## 示例里几个刻意的选择
+
+**模型填 `auto`** —— 让平台自动选。要钉死具体模型就用第 ① 步列出的
+`ModelId`。注意控制面**不校验**这个值，填错要到第 ④ 步 `prompt` 时才暴露。
+
+**`try/finally` 包住清理** —— 不是风格洁癖：中间任何一步抛异常都会漏下
+计费沙箱。
+
+**处理 `stopReason !== 'end_turn'`** —— 第一次跑很可能撞上额度或权限问题。
+这时服务端会把错误信息**塞进回复正文位**（实测「429 企业尚未激活」），既不走
+错误通道也不是模型输出。不判断 `stopReason` 就会把它当成模型的回答。
+`refusal` 里有结构化的 `category` / `statusCode` / `details` / `requestId`。
+
+**不改流量分发** —— `agent.updateRouting()` 直接影响线上，示例只建 TEST
+版本、不切流量。
+
+## 没覆盖的部分
+
+这些需要额外前置条件或会影响线上，示例里跳过了：
+
+- 流量灰度（`updateRouting`）、版本热迁移（`session.migrate`）
+- A2A 出入站（`a2a.enable`、`externalAgents.bind`）
+- 会话取消（`session.cancel`）、运行时换模型（`session.setModel`）
+- 多模态图片输入、技能/专家/连接器的配置闭环
+
+这些 API 的签名与语义见 [`node/api.md`](../node/api.md) 与
+[`python/api.md`](../python/api.md)，两份都按命名空间列全了参数与返回结构。
+
+## 排障
+
+| 现象 | 成因 |
+|------|------|
+| `AuthError` + 提示绑定企业身份 | 子账号没绑企业，或密钥不对 |
+| `stopReason=refusal` + 429 | 企业未激活 / 额度用尽 |
+| `stopReason=refusal` + 模型相关 | 该模型未开通，换第 ① 步列出的 `ModelId` |
+| 列表接口返回空但确实有数据 | `filters` 的 `name` 拼错了 —— 服务端**静默返回空列表**而非报错 |
+
+想看 SDK 内部日志（换票、建连、重连、401 作废）：
+
+```js
+new ManagedAgentClient({ logger: console, logLevel: 'debug' })
+```
+
+```python
+ManagedAgentClient(ClientOpts(logger=logging.getLogger("demo"), log_level="debug"))
+```
+
+完整 API 参考见 [`node/api.md`](../node/api.md) 与 [`python/api.md`](../python/api.md)。
