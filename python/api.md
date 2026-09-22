@@ -1555,7 +1555,19 @@ client = ManagedAgentClient(ClientOpts(logger=lg, log_level="debug"))
 ### 配置类型
 
 `ClientOpts`、`RequestOpts`、`PageOpts`、`AgentListOpts`、`SessionListOpts`、
-`Page`、`Credentials`、`Filter`、`Logger`、`LogLevel`、`Language`
+`Page`、`Credentials`、`Filter`、`Logger`、`LogLevel`、`Language`、
+`ChatCredentialProvider`
+
+> `ChatCredentialProvider` 是 Protocol —— 自定义鉴权时按它实现（默认实现
+> `OneIdCredentialProvider`，两者都从包根导出）。
+>
+> 实现它要落实两个方法：`get_token()` 自己管缓存与临期刷新（传输层每次请求都会调）；
+> `invalidate()` 在收到 **401** 时被调用，必须真的清掉缓存 —— 服务端可能提前失效
+> 一张本地看来还没到期的票，不清的话下次取票又拿回那张废票，401 一直复现。
+> 403 不会触发它（已认证但无权限，换新票也一样）。
+>
+> 若 `get_token()` 内部做了并发合并，注意 `invalidate()` 还要让**在途请求**的结果
+> 不进缓存 —— 否则那张刚判定为不可信的票会被在途请求写回，等于原地复活。
 
 ### 常量
 

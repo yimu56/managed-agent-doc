@@ -1669,6 +1669,11 @@ ManifestBuilder 相关：`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRef
 
 > `ConnectOpts` / `PromptOpts` 不继承 `RequestOpts`（数据面入参独立，见 §2）。
 > `ChatCredentialProvider` 是接口 —— 自定义鉴权时实现它（默认实现 `OneIdCredentialProvider`）。
+>
+> 实现它要落实两个方法：`getToken()` 自己管缓存与临期刷新（传输层每次请求都会调）；
+> `invalidate()` 在收到 **401** 时被调用，必须真的清掉缓存 —— 服务端可能提前失效
+> 一张本地看来还没到期的票，不清的话下次取票又拿回那张废票，401 一直复现。
+> 403 不会触发它（已认证但无权限，换新票也一样）。
 
 ### 常量
 
