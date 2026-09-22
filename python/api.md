@@ -257,7 +257,7 @@ res.get("stopReason")    # ❌ AttributeError
 | `proxy` | `str \| None` | — | HTTP 代理（**控制面**） |
 | `transport` | `httpx.AsyncBaseTransport \| None` | — | 替换**数据面**的 HTTP 传输层（链路追踪 / 代理 / 测试替身）；对应 Node 侧的 `ClientOpts.fetch` |
 | `logger` | `Logger \| None` | — | 兼容 `logging.Logger` |
-| `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"\|None` | `"off"` | `debug` 输出已脱敏的请求参数；`None` 等价 `"off"` |
+| `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"\|None` | `"off"` | 控制面与 ACP 共用；传了 `logger` 未指定时 ACP 侧按 `"warn"` 兜底，见 §13 |
 
 `Credentials(secret_id=..., secret_key=...)`。缺少凭证时构造即抛 `AuthError`；
 `log_level` 传上表以外的值抛 `ValidationError`（错误信息会列出合法取值）。
@@ -1436,19 +1436,55 @@ except NetworkError as e:
 
 `ValidationError` 在**发请求之前**抛出，说明参数写错了，重试无意义。
 
-### 日志脱敏
+### 日志
+
+SDK **不落盘、不调 `basicConfig`、不加任何 handler** —— 只调用你传入的 logger，
+写到哪由它决定。不传 `logger` 时回退模块级 `logging.getLogger("managed_agent_sdk")`，
+无 handler 时标准库会丢弃记录，即完全静默。
 
 ```python
 import logging
 from managed_agent_sdk import ClientOpts, ManagedAgentClient
 
-client = ManagedAgentClient(ClientOpts(
-    logger=logging.getLogger("ma"),
-    log_level="debug",
-))
+handler = logging.FileHandler("/var/log/myapp/sdk.log")
+lg = logging.getLogger("myapp")
+lg.addHandler(handler)
+lg.setLevel(logging.DEBUG)
+
+client = ManagedAgentClient(ClientOpts(logger=lg, log_level="debug"))
 ```
 
-会打印请求参数与耗时。这些字段被**递归遮蔽**为 `***`（大小写不敏感，递归 4 层）：
+控制面与数据面（ACP）共用这一组配置：
+
+| 级别 | 覆盖内容 |
+|------|---------|
+| `error` | ACP 鉴权失败（401/403，不重试）、换票返回空 `AccessToken` |
+| `warn` | 重连耗尽、心跳超时、换票失败后回退旧票、丢弃非法报文、token 缓存作废、服务端未返回 `ExpiresIn` 时的兜底估算 |
+| `debug` | 建连 / 断开 / 重连退避时长、SSE 流结束、控制面请求参数（已脱敏）、token 缓存命中 / 换新 / 并发合并 |
+
+`log_level` 默认 `"off"`；但**传了 `logger` 却没指定级别时按 `"warn"` 兜底** ——
+主动传 logger 就是想看到东西，静默到连 error 都没有会让人以为日志坏了。
+要彻底关掉请显式写 `log_level="off"`。
+
+未注入 `logger` 而走模块级回退时，**级别过滤交给标准库**（用
+`logging.getLogger("managed_agent_sdk").setLevel(...)` 调），SDK 不再二次过滤，
+避免和宿主的 `setLevel` 叠成两道闸。
+
+日志按层带固定前缀，两侧一致，可用同一套关键词检索：
+
+| 前缀 | 层 |
+|------|---|
+| `[capi]` | 控制面云 API 调用 |
+| `[auth]` | OneID 换票（缓存、临期刷新、并发合并、作废） |
+| `[acp-transport conn=<id>]` | 数据面传输，带连接 ID |
+
+> **ACP 日志只记元信息**（连接 ID、字节数、重连次数、错误类型），
+> **不记报文内容** —— SSE 帧里有用户对话正文，写进日志等于把用户输入落到
+> 你的日志系统里。需要看报文请在自己的 `on_chunk` / `subscribe` 里处理。
+
+### 日志脱敏
+
+`log_level="debug"` 会打印控制面请求参数与耗时。这些字段被**递归遮蔽**为 `***`（大小写不敏感，递归 4 层）：
 
 `secretId`、`secretKey`、`token`、`password`、`apiKey`、`secret`、`credential`、`authorization`、`chatToken`、`accessToken`、`manifest`
 

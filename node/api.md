@@ -182,7 +182,7 @@ interface Filter {
 | `language` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | 服务端错误信息语言 |
 | `proxy` | `string` | — | HTTP 代理，如 `http://127.0.0.1:12639` |
 | `logger` | `Logger` | — | 兼容 console / pino / winston |
-| `logLevel` | `'off' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'off'` | `debug` 输出已脱敏的请求参数 |
+| `logLevel` | `'off' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'off'` | 控制面与 ACP 共用；传了 `logger` 未指定时 ACP 侧按 `'warn'` 兜底，见 §12 |
 | `fetch` | `typeof fetch` | 全局 | 仅作用于 ACP 数据面 |
 
 **出参**：`ManagedAgentClient` 实例。缺少凭证时抛 `AuthError`。
@@ -1547,9 +1547,47 @@ try {
 - **内部超时** → `TimeoutError`
 - **调用方主动 abort** → **原样传播**你的 abort reason，不包装成业务错误
 
+### 日志
+
+SDK **不落盘、不配置任何 handler** —— 只调用你传入的 logger，写到哪由它决定。
+不传 `logger` 就完全静默。
+
+```ts
+import pino from 'pino';
+
+const client = new ManagedAgentClient({
+    logger: pino(pino.destination('/var/log/myapp/sdk.log')),
+    logLevel: 'debug',
+});
+```
+
+控制面与数据面（ACP）共用这一组配置：
+
+| 级别 | 覆盖内容 |
+|------|---------|
+| `error` | ACP 鉴权失败（401/403，不重试）、换票返回空 `AccessToken` |
+| `warn` | 重连耗尽、心跳超时、换票失败后回退旧票、丢弃非法报文、token 缓存作废、服务端未返回 `ExpiresIn` 时的兜底估算 |
+| `debug` | 建连 / 断开 / 重连退避时长、SSE 流结束、控制面请求参数（已脱敏）、token 缓存命中 / 换新 / 并发合并 |
+
+`logLevel` 默认 `'off'`；但**传了 `logger` 却没指定级别时按 `'warn'` 兜底** ——
+主动传 logger 就是想看到东西，静默到连 error 都没有会让人以为日志坏了。
+要彻底关掉请显式写 `logLevel: 'off'`。
+
+日志按层带固定前缀，两侧一致，可用同一套关键词检索：
+
+| 前缀 | 层 |
+|------|---|
+| `[capi]` | 控制面云 API 调用 |
+| `[auth]` | OneID 换票（缓存、临期刷新、并发合并、作废） |
+| `[acp-transport conn=<id>]` | 数据面传输，带连接 ID |
+
+> **ACP 日志只记元信息**（连接 ID、字节数、重连次数、错误类型），
+> **不记报文内容** —— SSE 帧里有用户对话正文，写进日志等于把用户输入落到
+> 你的日志系统里。需要看报文请在自己的 `onChunk` / `subscribe` 里处理。
+
 ### 日志脱敏
 
-`logLevel: 'debug'` 会打印请求参数，其中这些字段被递归遮蔽为 `***`（大小写不敏感，递归 4 层）：
+`logLevel: 'debug'` 会打印控制面请求参数，其中这些字段被递归遮蔽为 `***`（大小写不敏感，递归 4 层）：
 
 `secretId`、`secretKey`、`token`、`password`、`apiKey`、`secret`、`credential`、`authorization`、`chatToken`、`accessToken`、`manifest`
 
