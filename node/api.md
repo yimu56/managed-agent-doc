@@ -699,14 +699,18 @@ for (const e of page.items) {
 
 #### 读 token 用量
 
-这是 SDK 里**唯一**能拿到用量的地方：
+两个来源，给的东西不同，别混用：
 
-| 来源 | 有没有 |
-|------|--------|
-| `session.messages()` 的 `Message.TokenUsage` | ✅ |
-| `session.info()` | ❌ 出参无 token 字段 |
-| `session.prompt()` 的返回值 | ❌ 只有 `stopReason` |
-| ACP `usage_update` 通知 | ❌ 协议有定义，实测从不下发 |
+| 来源 | 有没有 | 给的是什么 |
+|------|--------|-----------|
+| `session.messages()` 的 `Message.TokenUsage` | ✅ | **按轮次累计的用量**，做计费 / 配额统计用 |
+| ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size`），做水位提示用 |
+| `session.info()` | ❌ | 出参无 token 字段 |
+| `session.prompt()` 的返回值 | ❌ | 只有 `stopReason` |
+
+`usage_update` 经 `subscribe()` / `onChunk` 的通知通道下发，字段见
+[§6.5 通知类型](#sessionsubscribelistener)。要做计费请用 `session.messages()` ——
+`usage_update` 的 `used` 是上下文占用，不是本轮消耗。
 
 ⚠️ **不是每个 `ASSISTANT` 事件都带 `TokenUsage`。** 一轮对话可能分段输出多个
 `ASSISTANT` 事件，服务端只在该轮**正常收尾**时写入，数值是整轮累计。实测一个
@@ -819,7 +823,7 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 |------|------|------|
 | `input` | `string \| ContentBlock[]` | 字符串等价于单个 text block；传数组支持多模态，见[下节](#多模态输入) |
 | `opts.onChunk` | `(n: SessionNotification) => void` | 流式增量回调 |
-| `opts.signal` | `AbortSignal` | abort 时向服务端发取消，Promise 以 `AbortError` reject |
+| `opts.signal` | `AbortSignal` | abort 时向服务端发取消，Promise 以 `name === 'AbortError'` 的 `Error` reject（非导出类，用 `name` 判别而不是 `instanceof`） |
 
 **出参**：`Promise<PromptResponse>`
 
@@ -829,9 +833,9 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 
 > **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离，要拼接文本请用 `onChunk` 或 `subscribe`。
 
-> **token 用量也不在返回值里** —— `PromptResponse` 只有 `stopReason`；ACP 协议虽定义了
-> `usage_update` 通知，但实测从不下发。要读用量请在本轮结束后调
-> `session.messages()`，见 [§6.3 读 token 用量](#sessionmessagesopts)。
+> **token 用量也不在返回值里** —— `PromptResponse` 只有 `stopReason`。上下文水位走
+> `usage_update` 通知，按轮次累计的用量在本轮结束后调 `session.messages()`，
+> 见 [§6.3 读 token 用量](#sessionmessagesopts)。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发），无需调用方加锁。
 
@@ -912,9 +916,22 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `current_mode_update` | 当前模式变化 |
 | `config_option_update` | 配置项变化 |
 | `session_info_update` | 会话信息变化 |
+| `usage_update` | 上下文水位更新 |
 
-> ACP 协议还定义了 `usage_update`（token 用量更新），但服务端**实测从不下发**，
-> 不要依赖它。要读用量见 [§6.3 读 token 用量](#sessionmessagesopts)。
+`usage_update` 的协议字段：
+
+| 字段 | 含义 |
+|------|------|
+| `used` | **当前上下文占用的 token**，不是本轮消耗 |
+| `size` | 上下文窗口总大小 |
+| `cost` | 会话累计成本（`amount` + `currency`），可选 |
+
+拿它做水位提示（`used / size`）是合适的；**做计费统计要用
+`session.messages()`** 的按轮累计用量，见 [§6.3 读 token 用量](#sessionmessagesopts)。
+
+> 服务端可能下发协议未定义的扩展字段（如各类分项 token）。TS 类型只声明协议
+> 字段，运行时对象上仍可能带着它们 —— 要用得自己断言类型，且不保证稳定。
+> Python 侧走 pydantic 运行时校验，协议外字段会被丢弃，**两侧行为不一致**。
 
 订阅者抛异常不影响其他订阅者。
 
@@ -1464,13 +1481,41 @@ client 侧自己拼这两个字段会与服务端写入重复。
 | `TimeoutError` | — | — | 请求超时 |
 | `ValidationError` | — | — | 本地校验失败，**未发请求** |
 | `AcpNetworkError` | — | — | ACP 建连失败或长连接中断，`session.connect()` 抛出 |
+| `AcpAuthError` | 401 / 403 | — | ACP 数据面鉴权失败，**不重试**，见下 |
 | `AcpProtocolError` | — | — | ACP 报文不合规、方法不支持、响应形状异常 |
 
-`AcpNetworkError` / `AcpProtocolError` 继承 `CloudAgentError` 而不是 `CapiError` ——
+`AcpNetworkError` / `AcpAuthError` / `AcpProtocolError` 继承 `CloudAgentError` 而不是 `CapiError` ——
 它们是会话长连接层的错误，与「控制面请求可能未到达服务端」的 `NetworkError` 是两件事，
 `instanceof NetworkError` 捕不到它们。
 
 `retryable` 为 `true` 的仅 `rate_limit` / `server_error` / `service_unavailable`，**它只是提示，不会自动重试**。
+
+### `AcpAuthError` 与 `AcpNetworkError` 的处置相反
+
+同为建连失败，但方向相反：网络抖动该重连，鉴权失败重连多少次都一样。所以
+连接层遇到 401 / 403 会**立即停止重试**并抛 `AcpAuthError`，而不是耗到握手超时
+再报一个「网络失败」——那样服务端给的拒绝理由就全丢了。
+
+异常上带着排障需要的一切：
+
+```ts
+import { AcpAuthError } from '@tencent-ai/managed-agent-sdk';
+
+try {
+    await session.connect();
+} catch (e) {
+    if (e instanceof AcpAuthError) {
+        console.error(e.httpStatus); // 401
+        console.error(e.requestId);  // 服务端 x-request-id，贴给服务端可直接定位
+        console.error(e.message);    // 含服务端响应原文
+        return;                      // 重试无意义
+    }
+    throw e;                         // AcpNetworkError 等交给上层决定是否重连
+}
+```
+
+`requestId` 取自响应头 `x-request-id`，`message` 带服务端响应体原文 —— 这两样
+一起贴给服务端团队就能定位，不需要再复现。
 
 ### `NetworkError` 要特别对待
 
@@ -1595,7 +1640,8 @@ ManifestBuilder 相关：`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRef
 | `DEFAULT_API_VERSION` | `'2026-07-09'` |
 | `DEFAULT_REGION` | `'ap-beijing'` |
 | `MANIFEST_VERSION` | `'2.0'` |
-| `MAX_PAGE_LIMIT` | `100`（agent / version / session / model 等域） |
+| `MAX_PAGE_LIMIT` | `100`，**全部列表方法统一** |
+| `SDK_VERSION` | 当前 SDK 版本号，如 `'0.0.1'`。提 issue 时附上它 |
 
 ### 工具函数
 
