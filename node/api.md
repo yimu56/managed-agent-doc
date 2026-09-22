@@ -706,7 +706,7 @@ for (const e of page.items) {
 | `session.messages()` 的 `Message.TokenUsage` | ✅ | **按轮次累计的用量**，做计费 / 配额统计用 |
 | ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size`），做水位提示用 |
 | `session.info()` | ❌ | 出参无 token 字段 |
-| `session.prompt()` 的返回值 | ❌ | 只有 `stopReason` |
+| `session.prompt()` 的返回值 | ❌ | 无用量字段（只有 `stopReason` 与 `refusal`） |
 
 `usage_update` 经 `subscribe()` / `onChunk` 的通知通道下发，字段见
 [§6.5 通知类型](#sessionsubscribelistener)。要做计费请用 `session.messages()` ——
@@ -830,12 +830,38 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `stopReason` | `string` | 本轮结束原因，如 `end_turn` |
+| `refusal` | `RefusalReason \| undefined` | 仅 `stopReason === 'refusal'` 时可能有值，见下 |
 
-> **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离，要拼接文本请用 `onChunk` 或 `subscribe`。
+**`RefusalReason`** —— 被拒的结构化原因。服务端放在 ACP 的 `_meta` 扩展位
+（键 `codebuddy.ai/errorMessage`），SDK 解析后透出：
 
-> **token 用量也不在返回值里** —— `PromptResponse` 只有 `stopReason`。上下文水位走
-> `usage_update` 通知，按轮次累计的用量在本轮结束后调 `session.messages()`，
-> 见 [§6.3 读 token 用量](#sessionmessagesopts)。
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `category` | `string?` | 粗分类，实测有 `rate_limit` / `internal`。服务端可能新增取值，**不要穷举匹配** |
+| `details` | `string?` | 面向人的完整描述，可直接展示。例：`'429 企业总额度已全部用尽，请联系企业管理员购买加量包。'` |
+| `requestId` | `string?` | 服务端请求 ID，报障时带上它 |
+| `statusCode` | `number?` | 底层 HTTP 状态码，如 `429` |
+| `source` | `string?` | 产生拒绝的上游组件，如 `lamp_agent_pool` |
+
+```ts
+const res = await session.prompt('...');
+if (res.stopReason === 'refusal') {
+    // 每个字段都可能缺失 —— 服务端不保证一定填
+    console.error(res.refusal?.category, res.refusal?.details, res.refusal?.requestId);
+}
+```
+
+> `refusal` **可能为 `undefined`**，即使 `stopReason === 'refusal'` —— 服务端不保证
+> 一定给 `_meta`。同一种故障在两侧 SDK 上 `category` 也可能不同（实测见过
+> `rate_limit` 与 `internal`），那是服务端行为，按 `details` 判断更可靠。
+> SDK 同时会记一条 `warn` 日志，含分类与 `requestId`。
+
+> **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离。两条路径：
+> 用 `onChunk` / `subscribe` 收增量，或在本轮结束后调 `session.messages()`
+> 按 `EventType === 'ASSISTANT'` 取 `Message.Content`。
+
+> **token 用量也不在返回值里**。上下文水位走 `usage_update` 通知，按轮次累计的
+> 用量在本轮结束后调 `session.messages()`，见 [§6.3 读 token 用量](#sessionmessagesopts)。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发），无需调用方加锁。
 
@@ -1577,7 +1603,7 @@ const client = new ManagedAgentClient({
 
 | 前缀 | 层 |
 |------|---|
-| `[capi]` | 控制面云 API 调用 |
+| `[capi <traceId>]` | 控制面云 API 调用。`traceId` 是本次调用的链路标识（8 位），同时写入 `X-TC-TraceId` 请求头 —— 请求 / 响应 / 错误三条日志共用它，报障时给服务端这个值即可定位 |
 | `[auth]` | OneID 换票（缓存、临期刷新、并发合并、作废） |
 | `[acp-transport conn=<id>]` | 数据面传输，带连接 ID |
 
