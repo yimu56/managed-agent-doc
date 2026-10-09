@@ -1,0 +1,346 @@
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font:
+        14px / 1.6 -apple-system,
+        BlinkMacSystemFont,
+        "PingFang SC",
+        "Microsoft YaHei",
+        sans-serif;
+    color: #1f2328;
+    background: #f6f8fa;
+}
+
+input,
+select,
+textarea,
+button {
+    font: inherit;
+}
+
+input,
+select,
+textarea {
+    padding: 6px 10px;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    background: #fff;
+}
+
+button {
+    padding: 6px 14px;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    background: #fff;
+    cursor: pointer;
+}
+
+button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+}
+
+.topbar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 10px 16px;
+    border-bottom: 1px solid #d0d7de;
+    background: #fff;
+}
+
+.topbar select {
+    min-width: 220px;
+    margin-left: auto;
+}
+
+.status {
+    color: #8c959f;
+}
+
+.status.on {
+    color: #1a7f37;
+}
+
+.error {
+    padding: 8px 16px;
+    color: #cf222e;
+    background: #ffebe9;
+}
+
+.main {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+}
+
+.sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 240px;
+    padding: 12px;
+    overflow-y: auto;
+    border-right: 1px solid #d0d7de;
+    background: #fff;
+}
+
+.session {
+    overflow: hidden;
+    border-color: transparent;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.session.active {
+    background: #ddf4ff;
+}
+
+.chat {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.messages {
+    flex: 1;
+    padding: 16px 24px;
+    overflow-y: auto;
+}
+
+.empty {
+    color: #8c959f;
+    text-align: center;
+}
+
+.message {
+    max-width: 75%;
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    word-break: break-word;
+}
+
+.message.user {
+    margin-left: auto;
+    color: #fff;
+    background: #0969da;
+    white-space: pre-wrap;
+}
+
+.message.assistant {
+    border: 1px solid #d0d7de;
+    background: #fff;
+}
+
+/* ── Markdown ── */
+
+.message.assistant > :first-child,
+.message.assistant p:first-child {
+    margin-top: 0;
+}
+
+.message.assistant > :last-child,
+.message.assistant p:last-child {
+    margin-bottom: 0;
+}
+
+.message.assistant p,
+.message.assistant ul,
+.message.assistant ol,
+.message.assistant pre,
+.message.assistant table {
+    margin: 8px 0;
+}
+
+.message.assistant pre {
+    padding: 10px 12px;
+    overflow-x: auto;
+    border-radius: 6px;
+    background: #f6f8fa;
+}
+
+.message.assistant code {
+    padding: 1px 4px;
+    border-radius: 4px;
+    font:
+        13px / 1.5 ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        monospace;
+    background: #f6f8fa;
+}
+
+.message.assistant pre code {
+    padding: 0;
+}
+
+.message.assistant table {
+    border-collapse: collapse;
+}
+
+.message.assistant th,
+.message.assistant td {
+    padding: 4px 10px;
+    border: 1px solid #d0d7de;
+}
+
+.message.assistant th {
+    background: #f6f8fa;
+}
+
+/* ── 思考过程与工具调用 ── */
+
+.thought {
+    margin: 4px 0;
+    color: #59636e;
+    font-size: 13px;
+}
+
+.thought summary {
+    cursor: pointer;
+    user-select: none;
+}
+
+.thought > div {
+    margin-top: 4px;
+    padding-left: 10px;
+    border-left: 2px solid #d0d7de;
+    white-space: pre-wrap;
+}
+
+/* 工具调用与思考过程同一套样式：折叠时一行，展开后左侧竖线 */
+.tool {
+    margin: 4px 0;
+    color: #59636e;
+    font-size: 13px;
+}
+
+.tool summary {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    cursor: pointer;
+    user-select: none;
+}
+
+/* 自定义 summary 为 flex 后，浏览器默认的折叠三角会消失，手动补回 */
+.tool summary::before {
+    content: "▸";
+}
+
+.tool[open] summary::before {
+    content: "▾";
+}
+
+.tool summary::-webkit-details-marker {
+    display: none;
+}
+
+.tool-icon {
+    color: #9a6700;
+}
+
+.tool.done .tool-icon {
+    color: #1a7f37;
+}
+
+.tool.failed .tool-icon {
+    color: #cf222e;
+}
+
+.tool-title {
+    color: #1f2328;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tool-detail {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tool-duration {
+    margin-left: auto;
+    color: #8c959f;
+}
+
+.tool-body {
+    margin-top: 4px;
+    padding-left: 10px;
+    border-left: 2px solid #d0d7de;
+}
+
+.tool-label {
+    margin-top: 6px;
+    font-weight: 600;
+}
+
+.message.assistant .tool-body pre {
+    max-height: 240px;
+    margin: 4px 0;
+    overflow: auto;
+    font:
+        12px / 1.5 ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        monospace;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.tool-empty {
+    margin: 4px 0;
+}
+
+.note {
+    margin-top: 6px;
+    color: #cf222e;
+    font-size: 12px;
+}
+
+.composer {
+    display: flex;
+    gap: 8px;
+    padding: 12px 24px 4px;
+}
+
+.composer textarea {
+    flex: 1;
+    resize: none;
+}
+
+/* 助手气泡底部的用量行 */
+.message-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    justify-content: space-between;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed #d0d7de;
+    color: #8c959f;
+    font-size: 12px;
+}
+
+.message-footer .trace {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    cursor: help;
+}
+
+.composer {
+    padding-bottom: 12px;
+}

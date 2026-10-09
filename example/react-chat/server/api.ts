@@ -1,0 +1,433 @@
+/**
+ * 示例的全部 SDK 调用都在这个文件里。
+ *
+ * SDK 依赖签名与 Node 运行时，不能在浏览器里直接用，所以由本地 Vite 开发服务器
+ * 中转：页面把凭证放在请求头里发过来，这里用它创建 `ManagedAgentClient`。
+ * 服务只监听 127.0.0.1，凭证不出本机，也不写日志。
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+    AuthError,
+    CloudAgentError,
+    ManagedAgentClient,
+    readUsageUpdate,
+    type Session,
+    type SessionNotification,
+} from '@tencent-ai/managed-agent-sdk';
+import {
+    applyEvent,
+    type ChatMessage,
+    type StreamEvent,
+    type ToolInfo,
+    type ToolStatus,
+} from '../src/types.ts';
+
+interface ClientEntry {
+    secretKey: string;
+    client: ManagedAgentClient;
+    /** 会话对象带着数据面连接，缓存起来复用，避免每轮重新建连 */
+    sessions: Map<string, Promise<Session>>;
+}
+
+interface Ctx {
+    req: IncomingMessage;
+    res: ServerResponse;
+    params: string[];
+    entry: ClientEntry;
+}
+
+class HttpError extends Error {
+    constructor(
+        readonly status: number,
+        message: string,
+    ) {
+        super(message);
+    }
+}
+
+const clients = new Map<string, ClientEntry>();
+
+function entryFor(req: IncomingMessage): ClientEntry {
+    const secretId = req.headers['x-secret-id'];
+    const secretKey = req.headers['x-secret-key'];
+    if (typeof secretId !== 'string' || typeof secretKey !== 'string' || !secretId || !secretKey) {
+        throw new HttpError(401, '请先在顶部填写 SecretId 和 SecretKey');
+    }
+    const hit = clients.get(secretId);
+    if (hit && hit.secretKey === secretKey) {
+        return hit;
+    }
+    const entry: ClientEntry = {
+        secretKey,
+        client: new ManagedAgentClient({ credentials: { secretId, secretKey } }),
+        sessions: new Map(),
+    };
+    clients.set(secretId, entry);
+    return entry;
+}
+
+function getSession(entry: ClientEntry, sessionId: string): Promise<Session> {
+    let session = entry.sessions.get(sessionId);
+    if (!session) {
+        session = entry.client.sessions.get(sessionId);
+        session.catch(() => entry.sessions.delete(sessionId));
+        entry.sessions.set(sessionId, session);
+    }
+    return session;
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+    let raw = '';
+    for await (const chunk of req) {
+        raw += chunk;
+    }
+    return raw ? JSON.parse(raw) : {};
+}
+
+// ── 接口 ────────────────────────────────────────────────
+
+/** Agent 下拉框：只列已有 Agent，示例不负责创建 */
+async function listAgents({ entry }: Ctx) {
+    const page = await entry.client.agents.list({ limit: 100 });
+    return page.items
+        .filter((a) => a.AgentId)
+        .map((a) => ({ id: a.AgentId, name: a.AgentName || a.AgentId }));
+}
+
+/** 左侧会话列表，最新的在前 */
+async function listSessions({ entry, params: [agentId] }: Ctx) {
+    const page = await entry.client.sessions.list({
+        limit: 100,
+        filters: [{ name: 'AgentId', values: [agentId] }],
+        sortBy: 'CREATED_AT',
+        sortDirection: 'DESC',
+    });
+    return page.items
+        .filter((s) => s.SessionId)
+        .map((s) => ({ id: s.SessionId, name: s.SessionName || s.CreatedTime || s.SessionId }));
+}
+
+/** 新对话：会拉起一个真实沙箱并开始计费，服务端没有单独删除会话的接口 */
+async function createSession({ entry, params: [agentId] }: Ctx) {
+    const agent = await entry.client.agents.get(agentId);
+    const session = await agent.sessions.create();
+    entry.sessions.set(session.sessionId, Promise.resolve(session));
+    return { id: session.sessionId, name: session.snapshot.CreatedTime || '新会话' };
+}
+
+/** 历史消息里的工具状态是大写枚举，流式通知里是小写，统一成页面的三种状态 */
+const HISTORY_TOOL_STATUS: Record<string, ToolStatus> = {
+    PENDING: 'running',
+    IN_PROGRESS: 'running',
+    SUCCEEDED: 'done',
+    FAILED: 'failed',
+};
+const STREAM_TOOL_STATUS: Record<string, ToolStatus> = {
+    pending: 'running',
+    in_progress: 'running',
+    completed: 'done',
+    failed: 'failed',
+};
+
+// ── 工具调用的展示信息 ──────────────────────────────────
+
+/** 单个字段最多推给页面的字符数，避免读大文件时一次推几 MB */
+const MAX_TOOL_TEXT = 4000;
+/** 依次尝试作为一句话简述的输入字段 */
+const DETAIL_KEYS = [
+    'description',
+    'command',
+    'file_path',
+    'path',
+    'pattern',
+    'query',
+    'url',
+    'skill',
+];
+
+function clip(text: string, max = MAX_TOOL_TEXT): string {
+    return text.length > max ? `${text.slice(0, max)}\n…（共 ${text.length} 字，已截断）` : text;
+}
+
+/** 历史里的输入输出是 JSON 字符串，能解析就解析，便于格式化 */
+function parseJson(value: unknown): unknown {
+    if (typeof value !== 'string') {
+        return value;
+    }
+    try {
+        return JSON.parse(value);
+    } catch {
+        return value;
+    }
+}
+
+/** 输入参数：格式化为缩进 JSON，同时挑一个字段作为简述 */
+function describeInput(raw: unknown): Pick<ToolInfo, 'input' | 'detail'> {
+    const value = parseJson(raw);
+    if (value === undefined || value === null || value === '') {
+        return {};
+    }
+    if (typeof value !== 'object') {
+        return { input: clip(String(value)) };
+    }
+    const record = value as Record<string, unknown>;
+    const key = DETAIL_KEYS.find((k) => typeof record[k] === 'string' && record[k]);
+    const detail = key ? (record[key] as string).split('\n')[0].slice(0, 80) : undefined;
+    return { input: clip(JSON.stringify(value, null, 2)), detail };
+}
+
+/**
+ * 输出文本。服务端常把输出包成 `{ text }` 或 `[{ text }]`，ACP 通知里还可能是
+ * content 块数组（文本或文件 diff），这里统一取出可读文本。
+ */
+function outputText(raw: unknown): string | undefined {
+    const value = parseJson(raw);
+    if (value === undefined || value === null || value === '') {
+        return undefined;
+    }
+    if (typeof value === 'string') {
+        return clip(value);
+    }
+    const items = Array.isArray(value) ? value : [value];
+    const texts = items.map((item) => {
+        if (item && typeof item === 'object') {
+            const o = item as Record<string, unknown>;
+            if (o.type === 'diff' && typeof o.path === 'string') {
+                return `修改 ${o.path}\n${typeof o.newText === 'string' ? o.newText : ''}`;
+            }
+            const inner = (o.type === 'content' ? o.content : o) as Record<string, unknown>;
+            if (typeof inner?.text === 'string') {
+                return inner.text;
+            }
+        }
+        return JSON.stringify(item, null, 2);
+    });
+    return clip(texts.join('\n\n'));
+}
+
+/**
+ * 切换到已有会话时加载历史。一轮回复可能分成多段 ASSISTANT 事件，中间穿插 TOOL
+ * 事件，这里把它们合并成一条助手消息。历史里没有思考过程。
+ */
+async function listMessages({ entry, params: [sessionId] }: Ctx) {
+    const session = await getSession(entry, sessionId);
+    let page = await session.messages({ limit: 100 });
+    if (page.totalCount > page.items.length) {
+        // 只显示最近 100 条
+        page = await session.messages({ limit: 100, offset: page.totalCount - 100 });
+    }
+    const events = [...page.items].sort((a, b) => (a.Sequence ?? 0) - (b.Sequence ?? 0));
+    const out: ChatMessage[] = [];
+    const assistant = () => {
+        const last = out.at(-1);
+        if (last?.role === 'assistant') {
+            return last;
+        }
+        const created: ChatMessage = { role: 'assistant', parts: [] };
+        out.push(created);
+        return created;
+    };
+    for (const e of events) {
+        if (e.EventType === 'USER') {
+            if (e.Message?.Content) {
+                out.push({ role: 'user', parts: [{ kind: 'text', text: e.Message.Content }] });
+            }
+        } else if (e.EventType === 'ASSISTANT') {
+            // 只有一轮收尾的 ASSISTANT 事件带 TokenUsage，数值是整轮累计
+            const tokens = e.Message?.TokenUsage;
+            if (tokens) {
+                assistant().usage = {
+                    inputTokens: tokens.InputTokens,
+                    outputTokens: tokens.OutputTokens,
+                    totalTokens: tokens.TotalTokens,
+                };
+            }
+            if (e.Message?.Content) {
+                const msg = assistant();
+                // 分段之间补空行，避免两段 Markdown 粘连
+                const text =
+                    msg.parts.at(-1)?.kind === 'text'
+                        ? `\n\n${e.Message.Content}`
+                        : e.Message.Content;
+                msg.parts = applyEvent(msg.parts, { type: 'text', text });
+            }
+        } else if (e.ToolCall) {
+            const call = e.ToolCall;
+            const msg = assistant();
+            msg.parts = applyEvent(msg.parts, {
+                type: 'tool',
+                id: call.ToolCallId ?? String(e.Sequence),
+                title: call.ToolName,
+                status: HISTORY_TOOL_STATUS[call.Status ?? ''],
+                ...describeInput(call.Input),
+                output: outputText(call.Output),
+                durationMs: call.DurationMs,
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * 把 ACP 通知转成页面需要的事件，其余通知类型（计划、模式切换等）示例不展示。
+ * `toolStarts` 记录每个工具调用首次出现的时间，结束时算出耗时（通知里不带耗时）。
+ */
+function toStreamEvent(
+    notification: SessionNotification,
+    toolStarts: Map<string, number>,
+): StreamEvent | undefined {
+    const { update } = notification;
+    switch (update.sessionUpdate) {
+        case 'agent_message_chunk':
+            return update.content.type === 'text'
+                ? { type: 'text', text: update.content.text }
+                : undefined;
+        case 'agent_thought_chunk':
+            return update.content.type === 'text'
+                ? { type: 'thought', text: update.content.text }
+                : undefined;
+        case 'usage_update': {
+            // 本轮输入/输出、缓存、模型是服务端扩展字段，上游类型没有声明，要经 SDK 的
+            // readUsageUpdate() 读取；used/size 是协议字段，表示上下文水位
+            const u = readUsageUpdate(notification);
+            return u
+                ? {
+                      type: 'usage',
+                      used: u.used,
+                      size: u.size,
+                      inputTokens: u.inputTokens,
+                      outputTokens: u.outputTokens,
+                      cachedReadTokens: u.cachedReadTokens,
+                      cachedWriteTokens: u.cachedWriteTokens,
+                      model: u.model,
+                  }
+                : undefined;
+        }
+        case 'tool_call':
+        case 'tool_call_update': {
+            const id = update.toolCallId;
+            const status = update.status ? STREAM_TOOL_STATUS[update.status] : undefined;
+            if (!toolStarts.has(id)) {
+                toolStarts.set(id, Date.now());
+            }
+            const finished = status === 'done' || status === 'failed';
+            return {
+                type: 'tool',
+                id,
+                title: update.title ?? undefined,
+                status,
+                ...describeInput(update.rawInput),
+                // 优先用原始输出；没有时退回协议的 content 块
+                output: outputText(update.rawOutput) ?? outputText(update.content),
+                durationMs: finished ? Date.now() - (toolStarts.get(id) ?? Date.now()) : undefined,
+            };
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * 发送消息，以 SSE 流式返回 `StreamEvent`（见 src/types.ts）：
+ * 回复文本、思考过程、工具调用，最后是一条 done 或 error。
+ */
+async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
+    const { text } = await readJson(req);
+    if (typeof text !== 'string' || !text.trim()) {
+        throw new HttpError(400, '消息不能为空');
+    }
+    const session = await getSession(entry, sessionId);
+
+    // 浏览器断开（关页面、刷新）时中止本轮，SDK 会通知服务端取消
+    const abort = new AbortController();
+    res.on('close', () => {
+        if (!res.writableEnded) {
+            abort.abort();
+        }
+    });
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const send = (event: StreamEvent) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+    const toolStarts = new Map<string, number>();
+
+    try {
+        const result = await session.prompt(text, {
+            signal: abort.signal,
+            // 回复文本只在流式回调里，不在返回值里
+            onChunk: (notification) => {
+                const event = toStreamEvent(notification, toolStarts);
+                if (event) {
+                    send(event);
+                }
+            },
+        });
+        send({
+            type: 'done',
+            stopReason: result.stopReason,
+            refusal: result.refusal,
+            usage: result.usage,
+            traceId: result.traceId,
+        });
+    } catch (err) {
+        if (!abort.signal.aborted) {
+            send({ type: 'error', ...describe(err) });
+        }
+    }
+    res.end();
+}
+
+/** 停止生成。取消后服务端回的 stopReason 可能是 cancelled 也可能是 end_turn，页面以自己的标记为准 */
+async function cancel({ entry, params: [sessionId] }: Ctx) {
+    const session = await getSession(entry, sessionId);
+    await session.cancel();
+    return { ok: true };
+}
+
+// ── 路由 ────────────────────────────────────────────────
+
+const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
+    ['GET', /^\/agents$/, listAgents],
+    ['GET', /^\/agents\/([^/]+)\/sessions$/, listSessions],
+    ['POST', /^\/agents\/([^/]+)\/sessions$/, createSession],
+    ['GET', /^\/sessions\/([^/]+)\/messages$/, listMessages],
+    ['POST', /^\/sessions\/([^/]+)\/prompt$/, prompt],
+    ['POST', /^\/sessions\/([^/]+)\/cancel$/, cancel],
+];
+
+function describe(err: unknown) {
+    return {
+        message: err instanceof Error ? err.message : String(err),
+        // SDK 的错误都带 requestId，报障时带上它
+        requestId: err instanceof CloudAgentError ? err.requestId : undefined,
+    };
+}
+
+function json(res: ServerResponse, status: number, body: unknown) {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+}
+
+/** 挂在 Vite 开发服务器的 `/api` 下，req.url 已去掉 `/api` 前缀 */
+export async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { pathname } = new URL(req.url ?? '/', 'http://localhost');
+    try {
+        for (const [method, pattern, handle] of routes) {
+            const match = req.method === method ? pattern.exec(pathname) : null;
+            if (match) {
+                const params = match.slice(1).map(decodeURIComponent);
+                const result = await handle({ req, res, params, entry: entryFor(req) });
+                if (!res.headersSent) {
+                    json(res, 200, result);
+                }
+                return;
+            }
+        }
+        json(res, 404, { message: `未知接口 ${req.method} ${pathname}` });
+    } catch (err) {
+        if (res.headersSent) {
+            res.end();
+            return;
+        }
+        const status = err instanceof HttpError ? err.status : err instanceof AuthError ? 401 : 500;
+        json(res, status, describe(err));
+    }
+}

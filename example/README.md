@@ -1,11 +1,13 @@
 # 入门示例
 
-一个能直接跑起来的完整流程，两种语言同构实现。
+一个能直接跑起来的完整流程，两种语言同构实现；另有一个可以在网页上对话的
+React 示例，见 [`react-chat/`](react-chat/README.md)。
 
 ```
 example/
-├── node/      main.mjs        + package.json
-└── python/    main.py         + requirements.txt
+├── node/        main.mjs        + package.json
+├── python/      main.py         + requirements.txt
+└── react-chat/  网页对话示例（Vite + React）
 ```
 
 ## 跑起来
@@ -94,11 +96,11 @@ await client.agents.get('<AgentId>').then((a) => a.delete());
 想看 SDK 内部日志（换票、建连、重连、401 作废）：
 
 ```js
-new ManagedAgentClient({ logger: console, logLevel: 'debug' })
+new ManagedAgentClient({ logger: { level: 'debug' } })
 ```
 
 ```python
-ManagedAgentClient(ClientOpts(logger=logging.getLogger("demo"), log_level="debug"))
+ManagedAgentClient(ClientOpts(logger=LoggerOpts(level="debug")))
 ```
 
 完整 API 参考见 [`node/api.md`](../node/api.md) 与 [`python/api.md`](../python/api.md)。

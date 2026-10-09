@@ -1,0 +1,69 @@
+# React 对话示例
+
+一个可以直接对话的网页：顶部填凭证、选 Agent，左侧切换会话，右侧流式对话。
+
+```
+react-chat/
+├── server/api.ts   全部 SDK 调用（挂在 Vite 开发服务器的 /api 下）
+├── src/App.tsx     页面
+├── src/api.ts      页面调用 /api 的封装
+├── src/types.ts    页面与服务共用的消息结构
+└── vite.config.ts
+```
+
+## 跑起来
+
+需要 Node ≥ 20.19。
+
+```bash
+npm install
+npm run dev
+```
+
+打开 <http://127.0.0.1:5173>，在顶部填入腾讯云子账号的 SecretId / SecretKey，
+点「连接」，选择一个 Agent。示例只列出已有 Agent，不负责创建，可以先跑
+[`../node`](../node) 示例或在控制台建一个。
+
+回复按 Markdown 渲染（含表格）。思考过程和工具调用默认折叠：工具调用折叠时
+显示状态、工具名、简述（命令、文件路径等）和耗时，展开可看输入参数与输出，
+单个字段超过 4000 字会截断。历史消息里没有思考过程。
+
+## 为什么要经过本地服务
+
+SDK 需要用 SecretKey 签名，只能在 Node 里运行，不能放进浏览器。所以页面把凭证
+放在请求头里发给本机的 Vite 开发服务器，由 `server/api.ts` 调用 SDK：
+
+- 服务只监听 `127.0.0.1`，凭证不出本机，也不会写进日志
+- 页面把凭证存在 `sessionStorage`，关掉标签页即清除
+
+这只适合本地体验。正式产品应把凭证放在自己的后端，不要让用户在页面上填写。
+
+## ⚠️ 会产生费用
+
+点「+ 新对话」会拉起一个**真实沙箱**并开始计费，发送消息会消耗 token。服务端
+**没有单独删除会话的接口**，会话只能随 Agent 一起删除，所以尽量复用已有会话。
+
+## 用到的 SDK 接口
+
+| 页面操作 | SDK 调用 |
+|---|---|
+| 连接 / Agent 下拉框 | `client.agents.list()` |
+| 左侧会话列表 | `client.sessions.list({ filters: [{ name: 'AgentId', ... }] })` |
+| 新对话 | `client.agents.get()` → `agent.sessions.create()` |
+| 切换会话加载历史 | `client.sessions.get()` → `session.messages()`，含 `TOOL` 事件 |
+| 发送消息 | `session.prompt(text, { onChunk, signal })`，回复文本在 `onChunk` 里 |
+| 回复、思考过程、工具调用 | `onChunk` 中的 `agent_message_chunk` / `agent_thought_chunk` / `tool_call` 与 `tool_call_update` |
+| 停止 | `session.cancel()` |
+| 助手气泡底部的用量（对话中实时刷新） | `onChunk` 中的 `usage_update`，经 `readUsageUpdate()` 读取服务端扩展字段；本轮结束再合并 `prompt()` 返回值的 `usage` 与 `traceId` |
+| 历史回复的用量 | `session.messages()` 中一轮收尾的 `ASSISTANT` 事件带的 `Message.TokenUsage` |
+
+## 排障
+
+| 现象 | 原因 |
+|---|---|
+| 连接时报签名验证失败 | SecretId / SecretKey 不对 |
+| 回复下方出现红字 | 本轮被拒（如额度用尽、企业未激活），红字是服务端给的原因，报障时带上 `requestId` |
+| 打开别人创建或其他渠道产生的会话，发送后报 403 / 建连超时 | 当前账号对该会话没有对话权限，新建一个会话即可 |
+
+想看 SDK 内部日志，在 `server/api.ts` 创建客户端时加上
+`logger: { level: 'debug' }`。
