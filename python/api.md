@@ -256,11 +256,11 @@ res.get("stopReason")    # ❌ AttributeError
 | `language` | `"zh-CN" \| "en-US"` | `"zh-CN"` | 服务端错误信息语言 |
 | `proxy` | `str \| None` | — | HTTP 代理（**控制面**） |
 | `transport` | `httpx.AsyncBaseTransport \| None` | — | 替换**数据面**的 HTTP 传输层（链路追踪 / 代理 / 测试替身）；对应 Node 侧的 `ClientOpts.fetch` |
-| `logger` | `Logger \| None` | — | 兼容 `logging.Logger` |
-| `log_level` | `"off"\|"error"\|"warn"\|"info"\|"debug"\|None` | `"off"` | 控制面与 ACP 共用；传了 `logger` 未指定时 ACP 侧按 `"warn"` 兜底，见 §13 |
+| `logger` | `LoggerOpts \| None` | 控制台开启（`warn`） | 日志配置，见[§ 日志](#日志)。`LoggerOpts(enable=False)` 关闭控制台；文件日志需单独配置。 |
+| `telemetry` | `TelemetryOpts \| None` | 上报开启（正式环境） | 云端任务事件上报，见[§ 上报](#上报)。`TelemetryOpts(enabled=False)` 关闭 |
 
 `Credentials(secret_id=..., secret_key=...)`。缺少凭证时构造即抛 `AuthError`；
-`log_level` 传上表以外的值抛 `ValidationError`（错误信息会列出合法取值）。
+`logger.level` 传上表以外的值抛 `ValidationError`（错误信息会列出合法取值）。
 
 ### 属性与方法
 
@@ -270,7 +270,7 @@ res.get("stopReason")    # ❌ AttributeError
 | `agents` | — | Agent 管理，见 §5 |
 | `sessions` | — | 跨 Agent 会话查询，见 §7.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
-| `aclose()` | `async` | 关闭连接池 |
+| `aclose()` | `async` | 等待上报发送完成，关闭上报线程与控制面资源；会话数据面连接需单独关闭 |
 
 ---
 
@@ -656,14 +656,15 @@ for e in page.items:
 
 | 来源 | 有没有 | 给的是什么 |
 |------|--------|-----------|
-| `session.messages()` 的 `Message["TokenUsage"]` | ✅ | **按轮次累计的用量**，做计费 / 配额统计用 |
-| ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size`），做水位提示用 |
+| `session.prompt()` 的返回值（`usage`） | ✅ | **本轮消耗**（input/output/缓存细节 + 实际模型），最及时 |
+| `session.messages()` 的 `Message["TokenUsage"]` | ✅ | **按轮次累计的用量**，做历史对账用 |
+| ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size` / `cost`），做水位提示用 |
 | `session.info()` | ❌ | 出参无 token 字段 |
-| `session.prompt()` 的返回值 | ❌ | 无用量字段（只有 `stop_reason` 与 `refusal`） |
 
 `usage_update` 经 `subscribe()` / `on_chunk` 的通知通道下发，字段见
-[§7.5 通知类型](#sessionsubscribelistener)。要做计费请用 `session.messages()` ——
-`usage_update` 的 `used` 是上下文占用，不是本轮消耗。
+[§7.5 通知类型](#sessionsubscribelistener)。做计费用 `prompt()` 返回值的
+`usage`（及时）或 `session.messages()`（对账）—— `usage_update` 的 `used`
+是上下文占用，不是本轮消耗。
 
 ⚠️ **不是每个 `ASSISTANT` 事件都带 `TokenUsage`。** 一轮对话可能分段输出多个
 `ASSISTANT` 事件，服务端只在该轮**正常收尾**时写入，数值是整轮累计。实测一个
@@ -772,6 +773,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `input` | `str \| list` | 传字符串时 SDK 包成 `[{"type": "text", "text": ...}]`；传 list 支持多模态，见[下节](#多模态输入) |
 | `opts.on_chunk` | `Callable` | 流式增量回调 |
 | `opts.cancel_event` | `asyncio.Event` | 置位时向服务端发取消 |
+| `opts.trace_id` | `str \| None` | 本轮 trace id（32 位小写 hex，非全 0）；不传时 SDK 自生成，格式不合法抛 `ValidationError` |
+| `opts.telemetry` | `TurnTelemetryOpts \| None` | 本轮上报上下文，见[§ 上报](#上报) |
 
 **出参**：`PromptResponse`（`managed_agent_sdk.acp_types`）
 
@@ -779,10 +782,17 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 |------|------|------|
 | `stop_reason` | `str` | 本轮结束原因，如 `end_turn` |
 | `refusal` | `RefusalReason \| None` | 仅 `stop_reason == "refusal"` 时可能有值，见下 |
+| `trace_id` | `str` | 本轮的 W3C trace id；`prompt()` 正常返回时可用于检索服务端链路。请求抛出异常时没有返回值。 |
+| `usage` | `UsageInfo \| None` | 本轮 token 消耗，服务端下发时有值，见下 |
 
-> 这是 SDK 收窄过的类型，不是上游 `acp.schema.PromptResponse`。上游那个还带
-> `usage`，但服务端在 endTurn 分支不映射它，恒为 `None` —— 透出去会让人以为
-> 能从这里读用量。
+**`UsageInfo`** —— 本轮 token 消耗（wire 层实测 2026-10 起服务端下发）。字段
+全部可选（服务端按需给）：`input_tokens` / `output_tokens` / `total_tokens` /
+`thought_tokens` / `cached_read_tokens` / `cached_write_tokens`（缓存命中，
+计费折扣依据），以及协议外扩展的 `model`（实际路由的模型，`model="auto"`
+时才有意义）与 `request_id`（业务请求 ID，与 `refusal.request_id` 同序列）。
+
+⚠️ `input_tokens` 含注入的 manifest 与系统提示词 —— 一句用户输入对应近 2 万
+input token 是正常的，成本预估按这个量级算。
 
 **`RefusalReason`** —— 被拒的结构化原因。服务端放在 ACP 的 `_meta` 扩展位
 （键 `codebuddy.ai/errorMessage`），SDK 解析后透出：
@@ -810,9 +820,6 @@ if res.stop_reason == "refusal" and res.refusal:
 > **回复文本不在返回值里** —— 协议把「流式内容」与「终局结果」分离。两条路径：
 > 用 `on_chunk` / `subscribe` 收增量，或在本轮结束后调 `session.messages()`
 > 按 `EventType == "ASSISTANT"` 取 `Message["Content"]`。
-
-> **token 用量也不在返回值里**。上下文水位走 `usage_update` 通知，按轮次累计的
-> 用量在本轮结束后调 `session.messages()`，见 [§7.3 读 token 用量](#读-token-用量)。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发）。
 
@@ -917,20 +924,26 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 | `session_info_update` | 会话信息变化 |
 | `usage_update` | 上下文水位更新 |
 
-`usage_update` 的协议字段：
+`usage_update` 的字段（协议 + 服务端扩展，wire 层实测 2026-10）：
 
 | 字段 | 含义 |
 |------|------|
 | `used` | **当前上下文占用的 token**，不是本轮消耗 |
 | `size` | 上下文窗口总大小 |
 | `cost` | 会话累计成本（`amount` + `currency`），可选 |
+| `input_tokens` / `output_tokens` | 本轮输入 / 输出（服务端扩展） |
+| `cached_read_tokens` / `cached_write_tokens` | 缓存读 / 写命中（服务端扩展） |
+| `model` | 实际路由的模型（服务端扩展） |
 
-拿它做水位提示（`used / size`）是合适的；**做计费统计要用
-`session.messages()`** 的按轮累计用量，见 [§7.3 读 token 用量](#读-token-用量)。
+拿它做水位提示（`used / size`）是合适的；**做计费统计用 `prompt()` 返回值的
+`usage`**，见 [§7.3 读 token 用量](#读-token-用量)。
 
-> 服务端可能下发协议未定义的扩展字段（如各类分项 token）。本侧走 pydantic
-> 运行时校验，**协议外字段会被丢弃**，拿不到。Node 侧无运行时校验，那些字段
-> 会留在对象上，**两侧行为不一致**。需要这些分项时请走 `session.messages()`。
+> `used`（水位）与 `input_tokens`（本轮）数值一致是正常的 —— 语义不同：
+> 前者是累计视角，后者是本轮视角。
+
+> 这些扩展字段由 SDK 的 `acp/compat.py` 补进上游 pydantic 模型（否则解析时
+> 会被静默丢弃），订阅回调里直接以属性访问 —— `update.input_tokens`、
+> `update.model` 等，与协议字段无差别。
 
 ### `session.cancel()`
 
@@ -1468,21 +1481,48 @@ except NetworkError as e:
 
 ### 日志
 
-SDK **不落盘、不调 `basicConfig`、不加任何 handler** —— 只调用你传入的 logger，
-写到哪由它决定。不传 `logger` 时回退模块级 `logging.getLogger("managed_agent_sdk")`，
-无 handler 时标准库会丢弃记录，即完全静默。
+一个 `logger` 配置对象管两个出口，各自独立开关与级别。默认开启控制台日志（`warn` 及更高级别），文件日志需显式配置 `file`。设置 `LoggerOpts(enable=False)` 可关闭控制台；文件出口独立控制：
 
 ```python
-import logging
-from managed_agent_sdk import ClientOpts, ManagedAgentClient
+from managed_agent_sdk import ClientOpts, LogFileOpts, LoggerOpts, ManagedAgentClient
 
-handler = logging.FileHandler("/var/log/myapp/sdk.log")
-lg = logging.getLogger("myapp")
-lg.addHandler(handler)
-lg.setLevel(logging.DEBUG)
-
-client = ManagedAgentClient(ClientOpts(logger=lg, log_level="debug"))
+client = ManagedAgentClient(ClientOpts(
+    logger=LoggerOpts(
+        enable=True,        # 控制台
+        level="warn",
+        sink=lg,            # 缺省用模块级 logging.getLogger("managed_agent_sdk")
+        file=LogFileOpts(   # 落盘。传了即开启，与控制台互不影响
+            level="debug",  # 文件记全量
+        ),
+    ),
+))
 ```
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `enable` | `bool` | `True` | 控制台日志开关；`False` 显式关闭 |
+| `level` | `LogLevel \| None` | `"warn"` | 控制台级别；`debug` 会输出**已脱敏**的请求参数。传上表以外的值抛 `ValidationError` |
+| `sink` | `Logger \| None` | 模块级 logger | 输出目标，兼容 `logging.Logger`；由 SDK 配置级别过滤，再由标准库决定最终输出 |
+| `file` | `LogFileOpts \| None` | — | 落盘配置，见下；传了即开启 |
+
+`LogFileOpts`：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `dir` | `str \| None` | `cwd/.wma-log` | 落盘目录；建不起来时回退系统临时目录，开启提示给出真实路径 |
+| `filename` | `str \| None` | `"sdk-debug"` | 文件名（不含扩展名） |
+| `level` | `LogLevel \| None` | `"debug"` | 文件级别，独立于控制台 |
+| `max_bytes` | `int \| None` | `10 MB` | 单文件上限，超过即轮转 |
+| `max_files` | `int \| None` | `3` | 归档保留数（磁盘上限约 `max_bytes × (max_files + 1)`） |
+| `retention_days` | `int \| None` | `7` | 归档保留天数，`0` 不按时间清理 |
+| `flush_ms` | `int \| None` | `1000` | 缓冲刷盘间隔 |
+
+文件带环境头（SDK 版本、运行时、地域、端点、超时），每行带时间戳与级别；
+`AKID` / `Bearer` / `secret_key` 类凭据写盘前被遮蔽，内网地址不遮（定位根因要用）。
+进程退出时自动刷干缓冲（`atexit` + 信号钩子）；也可手动 `client.close_log_file()`。
+跨运行追加，头部（pid 与开始时间）即会话分界。
+
+SDK **不调 `basicConfig`、不加任何 handler** —— 默认使用模块级 logger；最终是否输出仍受宿主的 `logging` 配置影响。
 
 控制面与数据面（ACP）共用这一组配置：
 
@@ -1492,19 +1532,14 @@ client = ManagedAgentClient(ClientOpts(logger=lg, log_level="debug"))
 | `warn` | 重连耗尽、心跳超时、换票失败后回退旧票、丢弃非法报文、token 缓存作废、服务端未返回 `ExpiresIn` 时的兜底估算 |
 | `debug` | 建连 / 断开 / 重连退避时长、SSE 流结束、控制面请求参数（已脱敏）、token 缓存命中 / 换新 / 并发合并 |
 
-`log_level` 默认 `"off"`；但**传了 `logger` 却没指定级别时按 `"warn"` 兜底** ——
-主动传 logger 就是想看到东西，静默到连 error 都没有会让人以为日志坏了。
-要彻底关掉请显式写 `log_level="off"`。
-
-未注入 `logger` 而走模块级回退时，**级别过滤交给标准库**（用
-`logging.getLogger("managed_agent_sdk").setLevel(...)` 调），SDK 不再二次过滤，
-避免和宿主的 `setLevel` 叠成两道闸。
+客户端默认在 SDK 层按 `"warn"` 过滤，也可配置 `level="off"` 或 `enable=False` 关闭控制台。即使宿主启用了 root logger，显式关闭仍有效。独立构造低层 ACP 对象且未配置 logger 时，继续由宿主的标准库 `logging` 控制级别。
 
 日志按层带固定前缀，两侧一致，可用同一套关键词检索：
 
 | 前缀 | 层 |
 |------|---|
-| `[capi <traceId>]` | 控制面云 API 调用。`traceId` 是本次调用的链路标识（8 位），同时写入 `X-TC-TraceId` 请求头 —— 请求 / 响应 / 错误三条日志共用它，报障时给服务端这个值即可定位 |
+| `[capi <traceId>]` | 控制面云 API 调用。记录完整 `X-TC-TraceId`（包括调用方传入的值），请求 / 响应 / 错误三条日志共用，便于服务端定位 |
+| `[session <sessionId>]` | 每轮 prompt 的开始、结束或失败日志带完整 `traceId`；失败时只记错误类型，不记录对话正文 |
 | `[auth]` | OneID 换票（缓存、临期刷新、并发合并、作废） |
 | `[acp-transport conn=<id>]` | 数据面传输，带连接 ID |
 
@@ -1517,6 +1552,80 @@ client = ManagedAgentClient(ClientOpts(logger=lg, log_level="debug"))
 `log_level="debug"` 会打印控制面请求参数与耗时。这些字段被**递归遮蔽**为 `***`（大小写不敏感，递归 4 层）：
 
 `secretId`、`secretKey`、`token`、`password`、`apiKey`、`secret`、`credential`、`authorization`、`chatToken`、`accessToken`、`manifest`
+
+### 上报
+
+SDK 内置云端任务 E2E 埋点，直接通过 HTTP 上报伽利略，无需额外注入或配置：接入 token 已内置，**默认开启并上报正式环境（`production`）**。上报在后台线程中批量进行，失败静默丢弃，不影响业务调用。
+
+```python
+from managed_agent_sdk import ClientOpts, ManagedAgentClient, PromptOpts, TelemetryOpts, TurnTelemetryOpts
+
+client = ManagedAgentClient()  # 默认即开启上报
+
+await session.prompt("...", PromptOpts(
+    trace_id=trace_id,                                       # 可选：业务在点击发送时生成的 trace
+    telemetry=TurnTelemetryOpts(click_time_ms=clicked_at),   # 可选：点击时刻，用于计算端到端耗时
+))
+
+# 显式关闭
+ManagedAgentClient(ClientOpts(telemetry=TelemetryOpts(enabled=False)))
+```
+
+`TelemetryOpts`（`ClientOpts.telemetry`）：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `enabled` | `bool` | `True` | 上报开关；`False` 显式关闭 |
+| `env` | `str \| None` | `"production"` | 上报环境；只有 `"production"` 进入正式环境，其余值进入测试环境。仅 SDK 自身的 e2e 联调设为 `"development"`，业务无需配置 |
+| `uid` | `str \| None` | `""` | 用户标识，写入批次信息 `uid` |
+| `app_version` | `str \| None` | SDK 版本 | 写入事件字段 `appVersion` 与批次信息 `version` |
+| `entry_source` | `str \| None` | `"wma"` | 入口来源，可被单轮配置覆盖 |
+| `http_post` | `Callable \| None` | urllib | 替换上报请求函数，签名 `(url, body, headers) -> None` |
+
+`TurnTelemetryOpts`（`session.prompt()` 的 `opts.telemetry`）：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `click_time_ms` | `int \| None` | `prompt()` 调用时刻 | 用户点击发送的时刻（epoch 毫秒），用于计算 `e2e_duration_ms` |
+| `entry_source` | `str \| None` | 客户端配置 | 覆盖本轮入口来源 |
+| `scene` | `str \| None` | 自动判定 | 新建会话首轮为 `new`，后续轮次及恢复的会话为 `continue` |
+| `model` | `str \| None` | 服务端返回的模型 | 发起本轮使用的模型；`auto` 原样上报，不被服务端返回的模型覆盖 |
+
+SDK 自动上报以下事件：
+
+| 事件 | 触发时机 | 专有字段 |
+|------|---------|---------|
+| `cloud_task_query_send` | 实际发送 `prompt` 前 | `sandbox_connect_duration_ms`（仅本轮发生建连时） |
+| `cloud_task_first_token` | 收到第一个非空回复片段 | `ttft_ms` |
+| `cloud_task_stream_idle` | 连续 2 分钟无响应数据，每轮最多一次 | — |
+| `cloud_task_turn_complete` | 本轮成功、取消或失败结束 | `status`、`finish_reason`、`turn_duration_ms`、`e2e_duration_ms`、`error_code`、`http_status_code` |
+| `cloud_task_acp_post` | 每次 ACP POST 完成或失败 | `acp_method`、`duration_ms`、`http_status_code`、`error_code` |
+| `cloud_task_acp_sse_connect` | 每次 ACP SSE 建连或重连 | `duration_ms`、`http_status_code`、`reconnect`、`error_code` |
+
+`cloud_task_click_send` 与页面离开等业务终态由业务方自行上报。
+
+每条事件都带公共字段：
+
+| 字段 | 说明 |
+|------|------|
+| `trace` | 本轮完整 `trace_id`，与 `PromptResponse.trace_id` 一致 |
+| `event_time_ms` | 事件发生时刻 |
+| `event_schema_version` | 当前为 `1.0.0` |
+| `appVersion` | 默认 SDK 版本 |
+| `os` | 仅 macOS / Windows 上报，取值 `macos` / `windows` |
+| `entry_source` | 默认 `wma` |
+| `scene` | `new` / `continue`，见上 |
+| `model` | 优先使用发起本轮时指定的模型；未指定时在服务端返回前省略，返回后加入后续事件 |
+| `conversation_id` | 会话 ID |
+
+批次信息另含 `uid`、`version`、`aid`、`env`、`platform`，扩展信息含 `sdk: "python"` 与 `sdk_version`。`aid` 是主机名与用户名的哈希，不上报原值。
+
+> **不上报对话内容** —— 用户输入、模型回复、图片、异常消息、拒绝详情与响应正文
+> 都不会发送。`error_code` 只发送受控类别，其他错误统一记为 `unknown`；不发送 `mode`。
+
+事件每满 20 条或每 2 秒发送一批，单次请求 5 秒超时；网络长时间不可用时队列最多保留
+1000 条，超出丢弃最旧的。`await client.aclose()` 等待队列发送完毕并关闭上报线程，进程
+退出时（`atexit`）也会尝试发送剩余事件；会话数据面连接需单独关闭。
 
 ---
 

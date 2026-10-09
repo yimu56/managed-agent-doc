@@ -21,14 +21,14 @@
  *    版本与会话，但中途 Ctrl-C 会留下计费资源 —— 那时要手动删掉打印出的
  *    AgentId。会话本身没有单独的销毁接口，只能靠删 Agent 回收。
  */
-import { ManagedAgentClient, ManifestBuilder } from '@tencent-ai/managed-agent-sdk';
+import { Agent, ManagedAgentClient, ManifestBuilder } from '@tencent-ai/managed-agent-sdk';
 
 /**
  * 凭证默认从 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` 读。
  * 也可以显式传：`new ManagedAgentClient({ credentials: { secretId, secretKey } })`。
  *
  * 想看 SDK 内部日志（换票、建连、重连）就加上 logger：
- *   new ManagedAgentClient({ logger: console, logLevel: 'debug' })
+ *   new ManagedAgentClient({ logger: { enable: true, level: 'debug' } })
  */
 const client = new ManagedAgentClient();
 
@@ -114,7 +114,7 @@ async function createAgent() {
  * 额外建的版本是 TEST 类型，要靠 `agent.updateRouting()` 才会接到流量
  * （本示例不改流量，那会影响线上）。
  *
- * @param {import('@tencent-ai/managed-agent-sdk').Agent} agent
+ * @param {Agent} agent
  */
 async function inspectVersions(agent) {
     console.log('\n【3/6】版本管理');
@@ -155,7 +155,7 @@ async function inspectVersions(agent) {
  * 会话即沙箱。服务端没有单独的会话销毁接口，只能靠删 Agent 级联回收，
  * 所以这里只建一个会话并全程复用。
  *
- * @param {import('@tencent-ai/managed-agent-sdk').Agent} agent
+ * @param {Agent} agent
  */
 async function runConversation(agent) {
     console.log('\n【4/6】对话（拉起沙箱 + 消耗 token）');
@@ -231,7 +231,7 @@ async function runConversation(agent) {
 // ⑤ 运维类接口
 // ════════════════════════════════════════════════════════════
 
-/** @param {import('@tencent-ai/managed-agent-sdk').Agent} agent */
+/** @param {Agent} agent */
 async function showMaintenance(agent) {
     console.log('\n【5/6】运维接口');
 

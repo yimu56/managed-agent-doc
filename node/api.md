@@ -181,9 +181,9 @@ interface Filter {
 | `timeout` | `number` | `30000` | 单请求超时（毫秒） |
 | `language` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | 服务端错误信息语言 |
 | `proxy` | `string` | — | HTTP 代理，如 `http://127.0.0.1:12639` |
-| `logger` | `Logger` | — | 兼容 console / pino / winston |
-| `logLevel` | `'off' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'off'` | 控制面与 ACP 共用；传了 `logger` 未指定时 ACP 侧按 `'warn'` 兜底，见 §12 |
+| `logger` | `LoggerOpts` | 控制台开启（`warn`） | 日志配置，见 [§12 日志](#日志)。`{ enable: false }` 关闭控制台；文件日志需单独配置。 |
 | `fetch` | `typeof fetch` | 全局 | 仅作用于 ACP 数据面 |
+| `telemetry` | `TelemetryOpts` | 上报开启（正式环境） | 云端任务事件上报，见 [§12 上报](#上报)。`{ enabled: false }` 关闭 |
 
 **出参**：`ManagedAgentClient` 实例。缺少凭证时抛 `AuthError`。
 
@@ -195,6 +195,7 @@ interface Filter {
 | `agents` | — | Agent 管理，见 §4 |
 | `sessions` | — | 跨 Agent 会话查询，见 §6.1 |
 | `models` | — | 平台内置模型查询，见 §4.0 |
+| `close()` | `Promise<void>` | 等待上报发送完成并关闭文件日志；会话数据面连接需单独关闭 |
 
 ---
 
@@ -703,14 +704,15 @@ for (const e of page.items) {
 
 | 来源 | 有没有 | 给的是什么 |
 |------|--------|-----------|
-| `session.messages()` 的 `Message.TokenUsage` | ✅ | **按轮次累计的用量**，做计费 / 配额统计用 |
-| ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size`），做水位提示用 |
+| `session.prompt()` 的返回值（`usage`） | ✅ | **本轮消耗**（input/output/缓存细节 + 实际模型），最及时 |
+| `session.messages()` 的 `Message.TokenUsage` | ✅ | **按轮次累计的用量**，做历史对账用 |
+| ACP `usage_update` 通知 | ✅ | **当前上下文水位**（`used` / `size` / `cost`），做水位提示用 |
 | `session.info()` | ❌ | 出参无 token 字段 |
-| `session.prompt()` 的返回值 | ❌ | 无用量字段（只有 `stopReason` 与 `refusal`） |
 
 `usage_update` 经 `subscribe()` / `onChunk` 的通知通道下发，字段见
-[§6.5 通知类型](#sessionsubscribelistener)。要做计费请用 `session.messages()` ——
-`usage_update` 的 `used` 是上下文占用，不是本轮消耗。
+[§6.5 通知类型](#sessionsubscribelistener)。做计费用 `prompt()` 返回值的 `usage`
+（及时）或 `session.messages()`（对账）—— `usage_update` 的 `used` 是上下文
+占用，不是本轮消耗。
 
 ⚠️ **不是每个 `ASSISTANT` 事件都带 `TokenUsage`。** 一轮对话可能分段输出多个
 `ASSISTANT` 事件，服务端只在该轮**正常收尾**时写入，数值是整轮累计。实测一个
@@ -824,6 +826,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `input` | `string \| ContentBlock[]` | 字符串等价于单个 text block；传数组支持多模态，见[下节](#多模态输入) |
 | `opts.onChunk` | `(n: SessionNotification) => void` | 流式增量回调 |
 | `opts.signal` | `AbortSignal` | abort 时向服务端发取消，Promise 以 `name === 'AbortError'` 的 `Error` reject（非导出类，用 `name` 判别而不是 `instanceof`） |
+| `opts.traceId` | `string` | 本轮 trace id（32 位小写 hex，非全 0）；不传时 SDK 自生成，格式不合法抛 `ValidationError` |
+| `opts.telemetry` | `TurnTelemetryOpts` | 本轮上报上下文，见 [§12 上报](#上报) |
 
 **出参**：`Promise<PromptResponse>`
 
@@ -831,6 +835,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 |------|------|------|
 | `stopReason` | `string` | 本轮结束原因，如 `end_turn` |
 | `refusal` | `RefusalReason \| undefined` | 仅 `stopReason === 'refusal'` 时可能有值，见下 |
+| `traceId` | `string` | 本轮的 W3C trace id；`prompt()` 正常返回时可用于检索服务端链路。请求抛出异常时没有返回值。 |
+| `usage` | `UsageInfo \| undefined` | 本轮 token 消耗，服务端下发时有值，见下 |
 
 **`RefusalReason`** —— 被拒的结构化原因。服务端放在 ACP 的 `_meta` 扩展位
 （键 `codebuddy.ai/errorMessage`），SDK 解析后透出：
@@ -860,8 +866,14 @@ if (res.stopReason === 'refusal') {
 > 用 `onChunk` / `subscribe` 收增量，或在本轮结束后调 `session.messages()`
 > 按 `EventType === 'ASSISTANT'` 取 `Message.Content`。
 
-> **token 用量也不在返回值里**。上下文水位走 `usage_update` 通知，按轮次累计的
-> 用量在本轮结束后调 `session.messages()`，见 [§6.3 读 token 用量](#sessionmessagesopts)。
+**`UsageInfo`** —— 本轮 token 消耗（wire 层实测 2026-10 起服务端下发）。字段
+全部可选（服务端按需给）：`inputTokens` / `outputTokens` / `totalTokens` /
+`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`（缓存命中，计费
+折扣依据），以及协议外扩展的 `model`（实际路由的模型，`model: 'auto'` 时才有
+意义）与 `requestId`（业务请求 ID，与 `refusal.requestId` 同序列）。
+
+⚠️ `inputTokens` 含注入的 manifest 与系统提示词 —— 一句用户输入对应近 2 万
+input token 是正常的，成本预估按这个量级算。
 
 同一会话的并发 `prompt` 会**自动排队**（协议要求同会话不能并发），无需调用方加锁。
 
@@ -944,20 +956,26 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `session_info_update` | 会话信息变化 |
 | `usage_update` | 上下文水位更新 |
 
-`usage_update` 的协议字段：
+`usage_update` 的字段（协议 + 服务端扩展，wire 层实测 2026-10）：
 
 | 字段 | 含义 |
 |------|------|
 | `used` | **当前上下文占用的 token**，不是本轮消耗 |
 | `size` | 上下文窗口总大小 |
 | `cost` | 会话累计成本（`amount` + `currency`），可选 |
+| `inputTokens` / `outputTokens` | 本轮输入 / 输出（服务端扩展） |
+| `cachedReadTokens` / `cachedWriteTokens` | 缓存读 / 写命中（服务端扩展） |
+| `model` | 实际路由的模型（服务端扩展） |
 
-拿它做水位提示（`used / size`）是合适的；**做计费统计要用
-`session.messages()`** 的按轮累计用量，见 [§6.3 读 token 用量](#sessionmessagesopts)。
+拿它做水位提示（`used / size`）是合适的；**做计费统计用 `prompt()` 返回值的
+`usage`**，见 [§6.3 读 token 用量](#sessionmessagesopts)。
 
-> 服务端可能下发协议未定义的扩展字段（如各类分项 token）。TS 类型只声明协议
-> 字段，运行时对象上仍可能带着它们 —— 要用得自己断言类型，且不保证稳定。
-> Python 侧走 pydantic 运行时校验，协议外字段会被丢弃，**两侧行为不一致**。
+> `used`（水位）与 `inputTokens`（本轮）数值一致是正常的 —— 语义不同：
+> 前者是累计视角，后者是本轮视角。
+
+> 上游 TS 类型只声明协议字段（`used` / `size` / `cost`）。服务端扩展字段
+> 运行时在，类型上要经 SDK 的 `readUsageUpdate(notification)` helper 读取；
+> 直接属性访问会编译报错。
 
 订阅者抛异常不影响其他订阅者。
 
@@ -1575,17 +1593,46 @@ try {
 
 ### 日志
 
-SDK **不落盘、不配置任何 handler** —— 只调用你传入的 logger，写到哪由它决定。
-不传 `logger` 就完全静默。
+一个 `logger` 配置对象管两个出口，各自独立开关与级别。默认开启控制台日志（`warn` 及更高级别），文件日志需显式配置 `file`。设置 `logger: { enable: false }` 可关闭控制台；文件出口独立控制：
 
 ```ts
 import pino from 'pino';
 
 const client = new ManagedAgentClient({
-    logger: pino(pino.destination('/var/log/myapp/sdk.log')),
-    logLevel: 'debug',
+    logger: {
+        enable: true,            // 控制台
+        level: 'warn',
+        sink: pino(pino.destination('/var/log/myapp/sdk.log')),  // 缺省用 console
+        file: {                 // 落盘。传了即开启，与控制台互不影响
+            level: 'debug',     // 文件记全量
+        },
+    },
 });
 ```
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `enable` | `boolean` | `true` | 控制台日志开关；`false` 显式关闭 |
+| `level` | `LogLevel` | `'warn'` | 控制台级别；`debug` 会输出**已脱敏**的请求参数 |
+| `sink` | `Logger` | 内置 `console` | 输出目标，兼容 pino / winston |
+| `file` | `LogFileOpts` | — | 落盘配置，见下；传了即开启 |
+
+`LogFileOpts`：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `dir` | `string` | `cwd/.wma-log` | 落盘目录；建不起来时回退系统临时目录，开启提示给出真实路径 |
+| `filename` | `string` | `'sdk-debug'` | 文件名（不含扩展名） |
+| `level` | `LogLevel` | `'debug'` | 文件级别，独立于控制台 |
+| `maxBytes` | `number` | `10 MB` | 单文件上限，超过即轮转 |
+| `maxFiles` | `number` | `3` | 归档保留数（磁盘上限约 `maxBytes × (maxFiles + 1)`） |
+| `retentionDays` | `number` | `7` | 归档保留天数，`0` 不按时间清理 |
+| `flushMs` | `number` | `1000` | 缓冲刷盘间隔 |
+
+文件带环境头（SDK 版本、运行时、地域、端点、超时），每行带时间戳与级别；
+`AKID` / `Bearer` / `secret_key` 类凭据写盘前被遮蔽，内网地址不遮（定位根因要用）。
+进程退出时自动刷干缓冲；也可手动 `client.closeLogFile()`。跨运行追加，
+头部（pid 与开始时间）即会话分界。
 
 控制面与数据面（ACP）共用这一组配置：
 
@@ -1595,15 +1642,12 @@ const client = new ManagedAgentClient({
 | `warn` | 重连耗尽、心跳超时、换票失败后回退旧票、丢弃非法报文、token 缓存作废、服务端未返回 `ExpiresIn` 时的兜底估算 |
 | `debug` | 建连 / 断开 / 重连退避时长、SSE 流结束、控制面请求参数（已脱敏）、token 缓存命中 / 换新 / 并发合并 |
 
-`logLevel` 默认 `'off'`；但**传了 `logger` 却没指定级别时按 `'warn'` 兜底** ——
-主动传 logger 就是想看到东西，静默到连 error 都没有会让人以为日志坏了。
-要彻底关掉请显式写 `logLevel: 'off'`。
-
 日志按层带固定前缀，两侧一致，可用同一套关键词检索：
 
 | 前缀 | 层 |
 |------|---|
-| `[capi <traceId>]` | 控制面云 API 调用。`traceId` 是本次调用的链路标识（8 位），同时写入 `X-TC-TraceId` 请求头 —— 请求 / 响应 / 错误三条日志共用它，报障时给服务端这个值即可定位 |
+| `[capi <traceId>]` | 控制面云 API 调用。记录完整 `X-TC-TraceId`（包括调用方传入的值），请求 / 响应 / 错误三条日志共用，便于服务端定位 |
+| `[session <sessionId>]` | 每轮 prompt 的开始、结束或失败日志带完整 `traceId`；失败时只记错误类型，不记录对话正文 |
 | `[auth]` | OneID 换票（缓存、临期刷新、并发合并、作废） |
 | `[acp-transport conn=<id>]` | 数据面传输，带连接 ID |
 
@@ -1616,6 +1660,78 @@ const client = new ManagedAgentClient({
 `logLevel: 'debug'` 会打印控制面请求参数，其中这些字段被递归遮蔽为 `***`（大小写不敏感，递归 4 层）：
 
 `secretId`、`secretKey`、`token`、`password`、`apiKey`、`secret`、`credential`、`authorization`、`chatToken`、`accessToken`、`manifest`
+
+### 上报
+
+SDK 内置云端任务 E2E 埋点，直接通过 HTTP 上报伽利略，无需额外注入或配置：接入 token 已内置，**默认开启并上报正式环境（`production`）**。上报异步、批量进行，失败静默丢弃，不影响业务调用。
+
+```ts
+const client = new ManagedAgentClient(); // 默认即开启上报
+
+await session.prompt('...', {
+    traceId,                    // 可选：业务在点击发送时生成的 trace
+    telemetry: { clickTimeMs }, // 可选：点击时刻，用于计算端到端耗时
+});
+
+// 显式关闭
+new ManagedAgentClient({ telemetry: { enabled: false } });
+```
+
+`TelemetryOpts`（`ClientOpts.telemetry`）：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `enabled` | `boolean` | `true` | 上报开关；`false` 显式关闭 |
+| `env` | `string` | `'production'` | 上报环境；只有 `'production'` 进入正式环境，其余值进入测试环境。仅 SDK 自身的 e2e 联调设为 `'development'`，业务无需配置 |
+| `uid` | `string` | `''` | 用户标识，写入批次信息 `uid` |
+| `appVersion` | `string` | SDK 版本 | 写入事件字段 `appVersion` 与批次信息 `version` |
+| `entrySource` | `string` | `'wma'` | 入口来源，可被单轮配置覆盖 |
+| `fetch` | `typeof fetch` | 全局 | 替换上报请求使用的 `fetch` |
+
+`TurnTelemetryOpts`（`session.prompt()` 的 `opts.telemetry`）：
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `clickTimeMs` | `number` | `prompt()` 调用时刻 | 用户点击发送的时刻（epoch 毫秒），用于计算 `e2e_duration_ms` |
+| `entrySource` | `string` | 客户端配置 | 覆盖本轮入口来源 |
+| `scene` | `string` | 自动判定 | 新建会话首轮为 `new`，后续轮次及恢复的会话为 `continue` |
+| `model` | `string` | 服务端返回的模型 | 发起本轮使用的模型；`auto` 原样上报，不被服务端返回的模型覆盖 |
+
+SDK 自动上报以下事件：
+
+| 事件 | 触发时机 | 专有字段 |
+|------|---------|---------|
+| `cloud_task_query_send` | 实际发送 `prompt` 前 | `sandbox_connect_duration_ms`（仅本轮发生建连时） |
+| `cloud_task_first_token` | 收到第一个非空回复片段 | `ttft_ms` |
+| `cloud_task_stream_idle` | 连续 2 分钟无响应数据，每轮最多一次 | — |
+| `cloud_task_turn_complete` | 本轮成功、取消或失败结束 | `status`、`finish_reason`、`turn_duration_ms`、`e2e_duration_ms`、`error_code`、`http_status_code` |
+| `cloud_task_acp_post` | 每次 ACP POST 完成或失败 | `acp_method`、`duration_ms`、`http_status_code`、`error_code` |
+| `cloud_task_acp_sse_connect` | 每次 ACP SSE 建连或重连 | `duration_ms`、`http_status_code`、`reconnect`、`error_code` |
+
+`cloud_task_click_send` 与页面离开等业务终态由业务方自行上报。
+
+每条事件都带公共字段：
+
+| 字段 | 说明 |
+|------|------|
+| `trace` | 本轮完整 `traceId`，与 `PromptResponse.traceId` 一致 |
+| `event_time_ms` | 事件发生时刻 |
+| `event_schema_version` | 当前为 `1.0.0` |
+| `appVersion` | 默认 SDK 版本 |
+| `os` | 仅 macOS / Windows 上报，取值 `macos` / `windows` |
+| `entry_source` | 默认 `wma` |
+| `scene` | `new` / `continue`，见上 |
+| `model` | 优先使用发起本轮时指定的模型；未指定时在服务端返回前省略，返回后加入后续事件 |
+| `conversation_id` | 会话 ID |
+
+批次信息另含 `uid`、`version`、`aid`、`env`、`platform`，扩展信息含 `sdk: 'node'` 与 `sdk_version`。`aid` 是主机名与用户名的哈希，不上报原值。
+
+> **不上报对话内容** —— 用户输入、模型回复、图片、异常消息、拒绝详情与响应正文
+> 都不会发送。`error_code` 只发送受控类别，其他错误统一记为 `unknown`；不发送 `mode`。
+
+事件每满 20 条或每 2 秒发送一批，单次请求 5 秒超时；网络长时间不可用时队列最多保留
+1000 条，超出丢弃最旧的。`client.close()` 等待队列发送完毕并关闭文件日志，进程正常
+退出前也会尝试发送剩余事件；会话数据面连接需单独关闭。
 
 ---
 
