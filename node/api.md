@@ -1685,7 +1685,7 @@ new ManagedAgentClient({ telemetry: { enabled: false } });
 | `env` | `string` | `'production'` | 上报环境；只有 `'production'` 进入正式环境，其余值进入测试环境。仅 SDK 自身的 e2e 联调设为 `'development'`，业务无需配置 |
 | `uid` | `string` | `''` | 用户标识，写入批次信息 `uid` |
 | `appVersion` | `string` | SDK 版本 | 写入事件字段 `appVersion` 与批次信息 `version` |
-| `entrySource` | `string` | `'wma'` | 入口来源，可被单轮配置覆盖 |
+| `entrySource` | `string` | `'wma_sdk_node'` | 入口来源，可被单轮配置覆盖 |
 | `fetch` | `typeof fetch` | 全局 | 替换上报请求使用的 `fetch` |
 
 `TurnTelemetryOpts`（`session.prompt()` 的 `opts.telemetry`）：
@@ -1719,7 +1719,7 @@ SDK 自动上报以下事件：
 | `event_schema_version` | 当前为 `1.0.0` |
 | `appVersion` | 默认 SDK 版本 |
 | `os` | 仅 macOS / Windows 上报，取值 `macos` / `windows` |
-| `entry_source` | 默认 `wma` |
+| `entry_source` | 默认 `wma_sdk_node`（Python SDK 为 `wma_sdk_python`） |
 | `scene` | `new` / `continue`，见上 |
 | `model` | 优先使用发起本轮时指定的模型；未指定时在服务端返回前省略，返回后加入后续事件 |
 | `conversation_id` | 会话 ID |
