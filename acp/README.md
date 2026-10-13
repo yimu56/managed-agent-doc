@@ -1,0 +1,506 @@
+# ACP 接入文档
+
+本文说明如何不经过 SDK、直接按 ACP（Agent Client Protocol）协议接入 Managed Agent 的对话能力。
+协议本身的定义见 [ACP 官方规范](https://agentclientprotocol.com)；本文只写本平台的接入方式、
+传输细节和服务端的扩展字段。
+
+文中标注「实测」的报文与状态码，取自 2026-10 对生产环境的抓包。
+
+## 目录
+
+- [1. 整体流程](#1-整体流程)
+- [2. 准备会话与凭证](#2-准备会话与凭证)
+- [3. 传输层](#3-传输层)
+- [4. 协议方法](#4-协议方法)
+- [5. 链路追踪](#5-链路追踪)
+- [6. 错误对照](#6-错误对照)
+- [7. 默认参数](#7-默认参数)
+
+---
+
+## 1. 整体流程
+
+接入分两段：控制面用腾讯云 API（TC3 签名）创建会话、换取数据面 token；数据面用 ACP 协议对话。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant API as 腾讯云 API
+    participant ACP as ACP 接入点
+
+    C->>API: CreateAgentSession(AgentId)
+    API-->>C: SessionId, EndpointSet
+    C->>API: DescribeUserAccessToken
+    API-->>C: AccessToken, ExpiresIn
+
+    C->>ACP: GET（建立 SSE 流）
+    ACP-->>C: 200 + Acp-Connection-Id
+    C->>ACP: POST initialize
+    ACP-->>C: 202（结果从 SSE 流返回）
+    C->>ACP: POST session/load
+    ACP-->>C: 202（结果从 SSE 流返回）
+
+    loop 每一轮对话
+        C->>ACP: POST session/prompt
+        ACP-->>C: SSE 流推送 session/update 通知
+        ACP-->>C: SSE 流返回 prompt 结果（stopReason）
+    end
+
+    C->>ACP: DELETE（关闭连接）
+    ACP-->>C: 204
+```
+
+---
+
+## 2. 准备会话与凭证
+
+### 2.1 创建会话
+
+调用云 API `CreateAgentSession`：
+
+| 项目 | 值 |
+|------|------|
+| 接入点 | `workbuddyenterprise.ap-beijing.tencentcloudapi.com` |
+| Version | `2026-07-09` |
+| Region | `ap-beijing` |
+| 入参 | `AgentId`（必填）、`VersionId`（可选，不传则按 Agent 的流量分配规则选版本） |
+| 出参 | `SessionId`、`EndpointSet` 等 |
+
+已有会话可用 `DescribeAgentSession(SessionId)` 重新取到 `EndpointSet`。
+
+> ⚠️ `CreateAgentSession` **不是幂等的**，每次调用都会拉起一个真实沙箱并产生费用。服务端没有销毁会话的接口，
+> 也没有空闲超时回收，关闭 ACP 连接不会释放沙箱。请复用会话，不要在循环里反复创建；网络超时后重试前，
+> 先用 `DescribeAgentSessionList` 确认是否已经创建成功。
+
+### 2.2 拼接 ACP 地址
+
+`EndpointSet` 是接入点数组，每个元素含 `EndpointType`（`PUBLIC` / `PRIVATE`）和 `Url`。
+优先取 `EndpointType` 为 `PUBLIC` 的 `Url`，在末尾加上固定路径 `/v1/agents/acp`：
+
+```text
+EndpointSet = [{"EndpointType":"PUBLIC","Url":"https://01M4TBXRFJXWFBET06Z82SAJM4.ma.workbuddy.cn"}]
+
+ACP 地址 = https://01M4TBXRFJXWFBET06Z82SAJM4.ma.workbuddy.cn/v1/agents/acp
+```
+
+`AgentId` 编码在域名的子域里，地域与私有化部署也由服务端决定。**不要自己拼接域名**，一律使用服务端下发的 `Url`。
+
+### 2.3 换取数据面 token
+
+调用云 API `DescribeUserAccessToken`（无业务入参，身份取自 TC3 签名里的账号）：
+
+| 出参 | 说明 |
+|------|------|
+| `AccessToken` | 数据面 token，放在 `Authorization: Bearer <AccessToken>` |
+| `TokenType` | token 类型 |
+| `ExpiresIn` | 有效期（秒） |
+| `Scope` | 权限范围 |
+
+使用要点：
+
+- token 是**用户级**的，同一个 token 可以给该用户的多个会话共用，建议在客户端级别缓存。
+- 到期前 5 分钟就换新 token，不要等到收到 401。`ExpiresIn` 缺失时按 3600 秒估算。
+- 多个请求同时需要换 token 时，只发一次 `DescribeUserAccessToken`，其余请求等待同一个结果。
+- 收到 401 时作废缓存并重新换取；收到 403 不要换 token 重试，权限不会因此改变。
+- `AccessToken` 为空，通常是子账号没有绑定企业身份。
+
+---
+
+## 3. 传输层
+
+传输方式是 Streamable HTTP：同一个 ACP 地址，用三种 HTTP 方法完成全部交互。
+
+| 方法 | 用途 |
+|------|------|
+| `GET` | 建立 SSE 长连接，接收服务端推送的全部消息（RPC 结果、通知、Agent 反向请求） |
+| `POST` | 发送一条 JSON-RPC 消息（请求、通知、或对 Agent 反向请求的响应） |
+| `DELETE` | 关闭本条连接 |
+
+### 3.1 请求头
+
+| 请求头 | GET | POST | DELETE | 说明 |
+|------|:---:|:---:|:---:|------|
+| `Authorization` | ✅ | ✅ | ✅ | `Bearer <AccessToken>` |
+| `X-Agent-Session-Id` | ✅ | ✅ | ✅ | 会话 ID。token 是用户级的，服务端靠这个头找到会话 |
+| `Acp-Connection-Id` | 重连时 | ✅ | ✅ | GET 响应头返回的连接 ID |
+| `Accept` | `text/event-stream` | `application/json, text/event-stream` | — | |
+| `Content-Type` | — | `application/json` | — | |
+| `Last-Event-ID` | 重连时 | — | — | 最后收到的 SSE 事件 `id`，用于从断点继续接收 |
+| `traceparent` / `X-Trace-Id` | 可选 | 可选 | 可选 | 见 [§5 链路追踪](#5-链路追踪) |
+
+### 3.2 建立 SSE 流（GET）
+
+```http
+GET /v1/agents/acp HTTP/1.1
+Host: 01M4TBXRFJXWFBET06Z82SAJM4.ma.workbuddy.cn
+Authorization: Bearer eyJhb...
+X-Agent-Session-Id: 2109950138386931712
+Accept: text/event-stream
+```
+
+成功时返回 `200`、`Content-Type: text/event-stream`，响应头 `Acp-Connection-Id` 带连接 ID（实测是一段较长的不透明字符串，原样保存即可）。
+响应头里没有 `Acp-Connection-Id` 时视为建连失败。
+
+SSE 帧格式（实测）：
+
+```text
+:
+
+event: message
+data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,...}}
+
+id: 5
+event: message
+data: {"jsonrpc":"2.0","method":"session/update","params":{...}}
+```
+
+- 以 `:` 开头的行是注释，建连后服务端先发一行带大量空格的注释。注释不含数据，但要算作连接仍然活跃。
+- `event` 为 `message` 或缺省时，`data` 是一条 JSON-RPC 消息；多行 `data` 按 SSE 规范拼接。
+- 对话期间的事件带递增的 `id`，记下最后一个，重连时放进 `Last-Event-ID`。
+- SSE 是标准格式，请使用成熟的 SSE 客户端库解析。
+
+### 3.3 发送消息（POST）
+
+```http
+POST /v1/agents/acp HTTP/1.1
+Authorization: Bearer eyJhb...
+X-Agent-Session-Id: 2109950138386931712
+Acp-Connection-Id: lc1.MTEu...
+Content-Type: application/json
+Accept: application/json, text/event-stream
+
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{...}}
+```
+
+POST 的响应有三种形式，客户端都要处理：
+
+| 响应 | 处理方式 |
+|------|------|
+| `202`，空响应体 | 结果稍后从 GET 的 SSE 流返回 |
+| `200`，`Content-Type: text/event-stream` | 在后台读完这条 SSE 流，其中的 JSON-RPC 消息与 GET 流同样处理；不要阻塞等待它结束再发下一条 POST |
+| `200`，`Content-Type: application/json` | 响应体就是一条 JSON-RPC 消息 |
+
+实测各方法的响应：
+
+| 方法 | HTTP 响应 | 结果从哪里返回 |
+|------|------|------|
+| `initialize` | `202` 空响应体 | GET 的 SSE 流 |
+| `session/load` | `202` 空响应体 | GET 的 SSE 流 |
+| `session/prompt` | `200` `text/event-stream`（流里只有注释行） | GET 的 SSE 流 |
+| `session/cancel` | `202` 空响应体 | 通知没有结果 |
+
+所以客户端要按 JSON-RPC 的 `id` 把结果和请求对应起来，不能假设结果一定在 POST 的响应里。
+
+### 3.4 断线重连
+
+- GET 的 SSE 流断开后重新发 GET，带上 `Last-Event-ID`；之后的 POST 使用最新一次 GET 响应里的 `Acp-Connection-Id`。
+- 重连间隔按指数退避：从 1 秒开始逐次翻倍，最多 30 秒，每次加上 ±25% 的随机抖动。
+- 60 秒内没有收到任何数据（包括注释行）时，判定连接失效，主动断开并重连。
+- GET 返回 401 或 403 时不要重连，重试不会改变结果，直接把响应体里的原因报给上层。
+- 重连只恢复连接，不要重新发送已经发出的 `session/prompt`。
+
+### 3.5 关闭连接（DELETE）
+
+```http
+DELETE /v1/agents/acp HTTP/1.1
+Authorization: Bearer eyJhb...
+X-Agent-Session-Id: 2109950138386931712
+Acp-Connection-Id: lc1.MTEu...
+```
+
+实测返回 `204`。DELETE 失败可以忽略，服务端会超时回收连接。DELETE 只关闭连接，会话和沙箱仍然存在，可以重新建连继续对话。
+
+---
+
+## 4. 协议方法
+
+每条连接建好后，依次发 `initialize`、`session/load`，然后才能发 `session/prompt`。
+会话由云 API 创建，数据面用 `session/load` 载入，不调用 `session/new`。
+
+### 4.1 `initialize`
+
+请求（实测）：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 0,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 1,
+    "clientCapabilities": {
+      "fs": { "readTextFile": false, "writeTextFile": false }
+    }
+  }
+}
+```
+
+客户端没有本地文件系统和终端，`fs` 两项都声明为 `false`。
+
+结果（实测）：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 0,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "elicitation": { "form": true, "url": true }
+    },
+    "agentInfo": { "name": "cloud-agent", "version": "1.0.0" }
+  }
+}
+```
+
+`agentCapabilities.loadSession` 不为 `true` 时无法继续，应报错。
+
+### 4.2 `session/load`
+
+请求（实测）：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "session/load",
+  "params": {
+    "sessionId": "2109950138386931712",
+    "cwd": "/workspace",
+    "mcpServers": []
+  }
+}
+```
+
+- `sessionId` 是 `CreateAgentSession` 返回的 `SessionId`。
+- `cwd` 固定为 `/workspace`（沙箱里的工作目录，由平台决定）。
+- `mcpServers` 传空数组。连接器在 Agent 版本上配置，由服务端装配，客户端不要在这里传。
+
+结果里带当前模型 `models.currentModelId` 和可用模式 `modes.availableModes` 等信息。
+
+### 4.3 `session/prompt`
+
+请求：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "2109950138386931712",
+    "prompt": [{ "type": "text", "text": "用一句话介绍你自己" }]
+  }
+}
+```
+
+`prompt` 是 `ContentBlock` 数组，可用的类型：
+
+| `type` | 关键字段 | 限制 |
+|------|------|------|
+| `text` | `text` | |
+| `image` | `data`（base64）、`mimeType`、`uri?` | `data` 不带 `data:` 前缀，必须是完整有效的图片，残缺图片会导致本轮 `stopReason` 为 `refusal` |
+| `resource_link` | `uri`、`name`、`mimeType?`、`size?`、`title?` | `uri` 必须是公网可以 GET 的 http(s) 地址，`file://` 和内网地址都不行；单个文件最大 100 MiB |
+
+结果：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "stopReason": "end_turn",
+    "usage": {
+      "inputTokens": 19427,
+      "outputTokens": 87,
+      "cachedReadTokens": 18752,
+      "cachedWriteTokens": 675,
+      "requestId": "01a134bef4ea72d1a6f1c7d09dbf31e8"
+    }
+  }
+}
+```
+
+- `stopReason`：本轮结束原因，常见 `end_turn`、`cancelled`、`refusal`。
+- `usage`：本轮 token 消耗。`model`（实际使用的模型）和 `requestId` 是服务端扩展字段。
+  `inputTokens` 包含系统提示词等注入内容，一句很短的输入对应近 2 万 input token 属于正常情况。
+- **回复文本不在结果里**，要从本轮的 `session/update` 通知中拼接，或在本轮结束后调用云 API `DescribeMessageEventList` 查询。
+
+使用约束：
+
+- **同一会话同时只能有一个 `session/prompt`**，上一轮返回结果后再发下一轮。
+- `session/prompt` 的结果要等整轮对话结束才返回，**不要给它设置普通的请求超时**。需要时间上限时，由客户端计时并发 `session/cancel`。
+- 模型绑定在 Agent 版本上；要换模型请创建使用该模型的版本，或使用 [§4.7](#47-sessionset_model实验性) 的 `session/set_model`。
+
+#### 拒绝原因
+
+`stopReason` 为 `refusal` 时，结果的 `_meta["codebuddy.ai/errorMessage"]` 可能带有拒绝原因。它的值是一个 **JSON 字符串**，解析后形如：
+
+```json
+{
+  "code": -32003,
+  "message": "企业总额度已全部用尽…",
+  "data": {
+    "category": "rate_limit",
+    "details": "429 企业总额度已全部用尽，请联系企业管理员购买加量包。",
+    "requestId": "01a0…",
+    "statusCode": 429,
+    "source": "lamp_agent_pool"
+  }
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `data.category` | 分类，实测有 `rate_limit` / `internal`，服务端可能新增取值，不要只按已知取值判断 |
+| `data.details` | 给人看的完整描述，可以直接展示 |
+| `data.requestId` | 服务端请求 ID，报障时提供 |
+| `data.statusCode` | 底层 HTTP 状态码 |
+| `data.source` | 产生拒绝的服务端组件 |
+
+服务端不保证一定提供 `_meta`，每个字段都可能缺失，解析失败时把原始字符串当作描述展示即可。
+
+### 4.4 `session/update` 通知
+
+对话期间服务端经 GET 的 SSE 流推送通知（没有 `id`，不需要响应）：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "2109950430113337344",
+    "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "我是 WorkBuddy" }
+    }
+  }
+}
+```
+
+按 `params.update.sessionUpdate` 区分类型：
+
+| 取值 | 含义 |
+|------|------|
+| `agent_message_chunk` | 回复文本的增量 |
+| `agent_thought_chunk` | 思考过程的增量 |
+| `user_message_chunk` | 用户消息回显 |
+| `tool_call` / `tool_call_update` | 工具调用开始 / 状态更新 |
+| `plan` / `plan_update` / `plan_removed` | 执行计划 |
+| `available_commands_update` | 可用命令变化 |
+| `current_mode_update` | 当前模式变化 |
+| `config_option_update` | 配置项变化 |
+| `session_info_update` | 会话状态变化，状态在 `update._meta["codebuddy.ai"].status`，实测有 `planning`、`working`、`completed` |
+| `usage_update` | 上下文占用情况 |
+| `session_end` | 本轮结束（服务端扩展，实测在 `usage_update` 之后出现） |
+
+实测一轮简单问答的通知顺序：若干 `session_info_update` → 若干 `agent_thought_chunk` → 若干 `agent_message_chunk` → `usage_update` → `session_end` → `session_info_update`。
+
+`usage_update` 的字段：
+
+| 字段 | 含义 |
+|------|------|
+| `used` | 当前上下文已占用的 token 数，是累计值，不是本轮消耗 |
+| `size` | 上下文窗口总大小 |
+| `cost` | 会话累计成本（`amount` + `currency`），可能没有 |
+| `inputTokens` / `outputTokens` | 本轮输入 / 输出 token（服务端扩展） |
+| `cachedReadTokens` / `cachedWriteTokens` | 缓存读取 / 写入的 token（服务端扩展） |
+| `model` | 实际使用的模型（服务端扩展） |
+
+`used / size` 适合做上下文占用提示；统计本轮消耗请用 `session/prompt` 结果里的 `usage`。
+
+### 4.5 扩展通知
+
+服务端还会推送方法名以 `_` 开头的扩展通知，例如实测出现的 `_codebuddy.ai/teams`（消息排队、开始处理等状态）。
+不需要时直接忽略，不要对它们回复错误。
+
+### 4.6 `session/cancel`
+
+取消进行中的一轮对话。这是一条通知，没有 `id`：
+
+```json
+{ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "2109950138386931712" } }
+```
+
+实测行为：
+
+| 观察项 | 结果 |
+|------|------|
+| POST 响应 | `202`，约 200ms |
+| 进行中的 `session/prompt` | 返回结果，`stopReason` 为 `cancelled` |
+
+发送 `session/cancel` 期间不要关闭连接，否则这条 POST 会被中止，服务端收不到取消。
+
+### 4.7 `session/set_model`（实验性）
+
+切换本会话使用的模型。这是协议扩展方法，方法名就是 `session/set_model`，前面**不加** `_`：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "session/set_model",
+  "params": { "sessionId": "2109950138386931712", "modelId": "hy4-preview-ioa" }
+}
+```
+
+该方法尚未稳定，参数与行为可能变化。
+
+### 4.8 Agent 反向发起的请求
+
+沙箱里的 Agent 可能经 SSE 流向客户端发 JSON-RPC 请求（带 `id`），客户端必须用 POST 回复一条同 `id` 的响应，否则 Agent 会一直等待：
+
+| 方法 | 回复方式 |
+|------|------|
+| `session/request_permission` | 没有人工确认能力时回复取消：`{"jsonrpc":"2.0","id":<同一个 id>,"result":{"outcome":{"outcome":"cancelled"}}}`，Agent 会按「用户取消」结束对应的工具调用，本轮对话继续 |
+| `fs/*`、终端相关方法 | `initialize` 时没有声明这些能力，按 JSON-RPC 回复 `-32601`（Method not found） |
+
+---
+
+## 5. 链路追踪
+
+每一轮对话生成一个 W3C trace 上下文，放在本轮发出的所有请求上（包括本轮内发生的建连、重连和 `session/cancel`）：
+
+| 请求头 | 格式 | 示例 |
+|------|------|------|
+| `traceparent` | `00-<traceId>-<spanId>-01` | `00-9ec99c893db94ddaad88c384cdbdc761-1a2b3c4d5e6f7a8b-01` |
+| `X-Trace-Id` | `<traceId>` | `9ec99c893db94ddaad88c384cdbdc761` |
+
+- `traceId` 是 32 位小写十六进制，不能全为 0；`spanId` 是 16 位小写十六进制，不能全为 0。格式不合法时服务端会忽略。
+- 服务端在响应头 `x-trace-id` 里回写 traceId。排查问题时提供这个值，可以检索服务端的完整链路。
+- 下一轮对话换新的 trace 上下文。
+
+---
+
+## 6. 错误对照
+
+| 场景 | 实测响应 | 处理方式 |
+|------|------|------|
+| 缺少 `Authorization` 或 token 无效 | `401`，响应体是网关的 HTML 页面 | 作废 token 缓存，重新调用 `DescribeUserAccessToken` 后重试一次 |
+| 已认证但没有权限 | `403` | 不要重试，检查账号权限 |
+| 缺少 `X-Agent-Session-Id` | `400` `{"error":"X-Agent-Session-Id header is required"}` | 补上请求头 |
+| 会话不属于该接入点的 Agent，或会话不存在 | `502` `{"error":"failed to resolve backend endpoint: ... session ... not found for agent ..."}` | 检查 `SessionId` 与 `EndpointSet` 是否来自同一个会话 |
+| GET 响应头没有 `Acp-Connection-Id` | — | 视为建连失败 |
+| 本轮被拒绝 | `session/prompt` 结果 `stopReason` 为 `refusal` | 读取 `_meta["codebuddy.ai/errorMessage"]`，见 [§4.3 拒绝原因](#拒绝原因) |
+
+非 2xx 响应请保留响应体和响应头 `x-request-id`，服务端的具体原因只在响应体里。
+
+---
+
+## 7. 默认参数
+
+下表是 SDK 使用的数值，直接接入时可作参考：
+
+| 参数 | 值 |
+|------|------|
+| ACP 协议版本 | `1` |
+| 沙箱工作目录（`cwd`） | `/workspace` |
+| GET 建连超时 | 30 秒 |
+| `initialize` 超时 | 30 秒 |
+| POST 请求超时（不含等待 `session/prompt` 结果） | 30 秒 |
+| 心跳超时（无任何数据） | 60 秒 |
+| 重连初始间隔 / 最大间隔 | 1 秒 / 30 秒，±25% 随机抖动 |
+| token 提前刷新时间 | 到期前 5 分钟 |
+| `ExpiresIn` 缺失时的估算有效期 | 3600 秒 |
+| DELETE 超时 | 5 秒 |
