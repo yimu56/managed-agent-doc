@@ -15,6 +15,7 @@
 - [5. 链路追踪](#5-链路追踪)
 - [6. 错误对照](#6-错误对照)
 - [7. 默认参数](#7-默认参数)
+- [8. 调用示例](#8-调用示例)
 
 ---
 
@@ -154,7 +155,7 @@ event: message
 data: {"jsonrpc":"2.0","method":"session/update","params":{...}}
 ```
 
-- 以 `:` 开头的行是注释，建连后服务端先发一行带大量空格的注释。注释不含数据，但要算作连接仍然活跃。
+- 以 `:` 开头的行是注释。建连后服务端先发一行带大量空格的注释，之后约每 10 秒发一行 `: heartbeat <毫秒时间戳>`。注释不含数据，但要算作连接仍然活跃。
 - `event` 为 `message` 或缺省时，`data` 是一条 JSON-RPC 消息；多行 `data` 按 SSE 规范拼接。
 - 对话期间的事件带递增的 `id`，记下最后一个，重连时放进 `Last-Event-ID`。
 - SSE 是标准格式，请使用成熟的 SSE 客户端库解析。
@@ -186,10 +187,10 @@ POST 的响应有三种形式，客户端都要处理：
 |------|------|------|
 | `initialize` | `202` 空响应体 | GET 的 SSE 流 |
 | `session/load` | `202` 空响应体 | GET 的 SSE 流 |
-| `session/prompt` | `200` `text/event-stream`（流里只有注释行） | GET 的 SSE 流 |
+| `session/prompt` | `200` `text/event-stream`，整轮结束后才关闭 | 两种都实测出现过：POST 返回的 SSE 流（同时带有 `_codebuddy.ai/teams` 通知），或 GET 的 SSE 流（POST 的流里只有注释行） |
 | `session/cancel` | `202` 空响应体 | 通知没有结果 |
 
-所以客户端要按 JSON-RPC 的 `id` 把结果和请求对应起来，不能假设结果一定在 POST 的响应里。
+所以客户端要同时读取 GET 的流和 POST 返回的流，按 JSON-RPC 的 `id` 把结果和请求对应起来。
 
 ### 3.4 断线重连
 
@@ -504,3 +505,133 @@ Acp-Connection-Id: lc1.MTEu...
 | token 提前刷新时间 | 到期前 5 分钟 |
 | `ExpiresIn` 缺失时的估算有效期 | 3600 秒 |
 | DELETE 超时 | 5 秒 |
+
+---
+
+## 8. 调用示例
+
+用 curl 完成一轮对话。以下命令假设已经按 §2 拿到这三个值，bash 和 zsh 都可以执行：
+
+```bash
+export ACP_URL='https://<接入点>/v1/agents/acp'   # §2.2
+export SESSION_ID='<SessionId>'                   # §2.1
+export TOKEN='<AccessToken>'                      # §2.3
+```
+
+### 第 1 步：建立 SSE 流（§3.2）
+
+GET 在后台持续运行，响应头写入 `acp-headers.txt`，SSE 流写入 `acp-stream.log`。可以在另一个终端用 `tail -f acp-stream.log` 实时查看。
+
+```bash
+curl -sS -N "$ACP_URL" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Agent-Session-Id: $SESSION_ID" \
+  -H 'Accept: text/event-stream' \
+  -D acp-headers.txt -o acp-stream.log &
+GET_PID=$!
+
+sleep 2 && cat acp-headers.txt
+```
+
+从响应头里复制 `acp-connection-id` 的值：
+
+```bash
+export CONN_ID='<acp-connection-id 的值>'
+```
+
+### 第 2 步：`initialize` 与 `session/load`（§4.1、§4.2）
+
+POST 的公共请求头都一样，先定义一个函数：
+
+```bash
+acp_post() {
+  curl -sS -N -X POST "$ACP_URL" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "X-Agent-Session-Id: $SESSION_ID" \
+    -H "Acp-Connection-Id: $CONN_ID" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -w '\nHTTP %{http_code}\n' \
+    "$@"
+}
+
+acp_post -d '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false}}}}'
+
+acp_post -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/load\",\"params\":{\"sessionId\":\"$SESSION_ID\",\"cwd\":\"/workspace\",\"mcpServers\":[]}}"
+```
+
+两条都返回 `HTTP 202`，结果在 `acp-stream.log` 里（实测）：
+
+```text
+data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"elicitation":{"form":true,"url":true}},"agentInfo":{"name":"cloud-agent","version":"1.0.0"}}}
+data: {"jsonrpc":"2.0","id":1,"result":{"_meta":{"codebuddy.ai":{"historyEndOffset":-1}},"models":{...,"currentModelId":"auto"},"modes":{...}}}
+```
+
+### 第 3 步：`session/prompt`（§4.3、§5）
+
+这条命令要等整轮对话结束才返回。
+
+```bash
+TRACE_ID=$(openssl rand -hex 16)
+acp_post \
+  -H "traceparent: 00-$TRACE_ID-$(openssl rand -hex 8)-01" \
+  -H "X-Trace-Id: $TRACE_ID" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"$SESSION_ID\",\"prompt\":[{\"type\":\"text\",\"text\":\"用一句话介绍你自己\"}]}}"
+```
+
+实测输出（省略了注释行里的大量空格），本轮结果在 POST 的响应体里：
+
+```text
+:
+
+event: message
+data: {"jsonrpc":"2.0","method":"_codebuddy.ai/teams","params":{"messageId":"a79b79d4-...","position":0,"queueVersion":1,"senderUserId":"100053009053","type":"queued"}}
+
+: heartbeat 1791948460259
+
+event: message
+data: {"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":19414,"outputTokens":421,"cachedReadTokens":1024,"cachedWriteTokens":18390,"requestId":"01a138736d787fa2b8b795f4a096661e"}}}
+
+HTTP 200
+```
+
+回复文本以 `agent_message_chunk` 通知的形式出现在 `acp-stream.log` 里（实测）：
+
+```text
+data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"2110210830792859648","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"我是"}}}}
+data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"2110210830792859648","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" Work"}}}}
+data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"2110210830792859648","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bud"}}}}
+```
+
+把同一轮所有 `agent_message_chunk` 的 `text` 按顺序拼接起来，就是完整回复。
+
+### 第 4 步：取消进行中的一轮（§4.6）
+
+```bash
+acp_post -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"$SESSION_ID\",\"prompt\":[{\"type\":\"text\",\"text\":\"写一篇 800 字的散文，主题是秋天\"}]}}" &
+PROMPT_PID=$!
+sleep 5
+
+acp_post -d "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"$SESSION_ID\"}}"
+wait $PROMPT_PID
+```
+
+实测 `session/cancel` 返回 `HTTP 202`，随后 `id` 为 3 的结果是：
+
+```text
+data: {"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}
+```
+
+### 第 5 步：关闭连接（§3.5）
+
+```bash
+curl -sS -X DELETE "$ACP_URL" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Agent-Session-Id: $SESSION_ID" \
+  -H "Acp-Connection-Id: $CONN_ID" \
+  -w 'HTTP %{http_code}\n'
+
+kill $GET_PID
+```
+
+实测返回 `HTTP 204`。会话和沙箱仍然存在，下次从第 1 步开始即可继续对话。
