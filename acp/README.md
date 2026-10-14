@@ -455,7 +455,69 @@ Acp-Connection-Id: lc1.MTEu...
 | 方法 | 回复方式 |
 |------|------|
 | `session/request_permission` | 没有人工确认能力时回复取消：`{"jsonrpc":"2.0","id":<同一个 id>,"result":{"outcome":{"outcome":"cancelled"}}}`，Agent 会按「用户取消」结束对应的工具调用，本轮对话继续 |
+| `_codebuddy.ai/question` | Agent 的 `AskUserQuestion` 工具向用户提问，回复用户的回答，见 §4.8.1 |
 | `fs/*`、终端相关方法 | `initialize` 时没有声明这些能力，按 JSON-RPC 回复 `-32601`（Method not found） |
+
+#### 4.8.1 `_codebuddy.ai/question`
+
+模型调用 `AskUserQuestion` 工具时，Agent 经 SSE 流发来这条请求，并等待回复后才继续本轮：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "1",
+  "method": "_codebuddy.ai/question",
+  "params": {
+    "sessionId": "2109950138386931712",
+    "toolCallId": "call_00_xxx",
+    "inputType": "question",
+    "schema": {
+      "questions": [
+        {
+          "id": "q_0",
+          "question": "你更喜欢哪种编程语言？",
+          "header": "编程语言",
+          "options": [
+            { "label": "TypeScript", "description": "前端常用" },
+            { "label": "Python", "description": "数据处理常用" }
+          ],
+          "multiSelect": false
+        }
+      ]
+    }
+  }
+}
+```
+
+`toolCallId` 与同一轮 `session/update` 里 `AskUserQuestion` 工具调用的 `toolCallId` 相同。`questions` 是模型的原始输出，服务端原样转发，展示前需要整理：
+
+| 字段 | 整理方式 |
+|------|------|
+| 题面 | 依次取 `question`、`header`，都没有时用 `Q1`、`Q2` 这样的序号 |
+| 选项 | 依次取 `options`、`answers`；每个选项可能是字符串，也可能是对象，对象依次取 `label`、`value`、`description` 作为选项文本，都没有时丢弃该选项 |
+| 多选 | `multiSelect` 为 `true` 时允许多选 |
+
+回复的 `result.outcome` 是嵌套对象，三种动作：
+
+| 动作 | `result` | Agent 的处理 |
+|------|------|------|
+| 提交 | `{"outcome":{"outcome":"submitted","data":{"answers":{"q_0":"TypeScript"}}}}` | 把回答交给模型，本轮继续 |
+| 跳过 | `{"outcome":{"outcome":"submitted","data":{"answers":{"_action":"skip_question"}}}}` | 告诉模型用户不回答、用已有信息继续，本轮继续 |
+| 停止 | `{"outcome":{"outcome":"cancelled","reason":"user cancelled"}}` | 用户停止了本轮，只在本轮被停止时使用 |
+
+`answers` 的写法：
+
+- 键为 `q_<序号>`，序号按题目在 `questions` 里的顺序从 0 开始。
+- 值是字符串。多选的多个选项用 `, `（逗号加空格）连接；用户也可以不选选项、直接输入文字。
+- 每道题都要给值，没有作答的题填 `未回答`。
+
+请求丢失的处理：
+
+- 按会话所属版本的运行后端，提问请求由 sandbox-proxy 或 lamp 下发。lamp 下发的请求会随断线重连重新下发，回答后不再重发。
+- sandbox-proxy 只推送一次，不随断线重连重新下发：请求下发时 SSE 流正好断开，客户端就收不到这条请求。
+- 同一个工具调用还会以 `session/update` 的 `tool_call` 下发：`_meta["codebuddy.ai"].toolName`（sandbox-proxy）或 `update._meta["codebuddy.ai/toolName"]`（lamp）为 `AskUserQuestion`，`rawInput.questions` 是同样的题目。
+- 客户端收到这条 `tool_call` 后约 1.5 秒仍没收到提问请求、工具调用也还没结束（没有收到 `completed` / `failed` 等结束状态），就用 `rawInput.questions` 向用户提问，回复时以 `toolCallId` 作为 JSON-RPC `id`。sandbox-proxy 收到 `id` 对不上的回复时，如果只有一个提问在等待回答，就把回复交给这个提问。
+- 提问请求随后到达时用同一个回答回复它的 `id`，不要再问一次用户。
 
 ---
 

@@ -213,7 +213,7 @@ await session.migrate(versionId);  // 原沙箱热更新配置，sessionId 不�
 
 // 数据面
 await session.connect();
-await session.prompt(input, { onChunk?, signal? });
+await session.prompt(input, { onChunk?, signal?, onQuestion? });
 const unsub = session.subscribe(listener);
 await session.cancel();
 await session.setModel(modelId);   // @experimental
@@ -228,6 +228,8 @@ session.connectionState   // 'CLOSED' | 'CONNECTING' | 'OPEN' | ...
 本地抛 `ValidationError`、不发请求。手动翻页直接用这个常量作步长。
 
 `prompt()` **没有请求超时** —— 服务端不响应时会一直等待。需要上限请传 `signal`（`AbortSignal.timeout(ms)`），SDK 会在 abort 时向服务端发 `session/cancel`。
+
+模型调用 `AskUserQuestion` 工具向用户提问时，SDK 把提问交给 `onQuestion`，用它返回的回答（提交或跳过）回复 Agent；不传时 SDK 回复跳过。详见 [API 参考 · 向用户提问](./api.md#向用户提问)。
 
 `migrate()` 的典型场景是「改完配置让运行中的测试会话立即生效」—— 沙箱不重启，上下文与 ACP 连接都保留。允许在 `FAILED` 状态迁移，便于配置写错后救回原会话。
 

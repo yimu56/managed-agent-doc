@@ -260,6 +260,10 @@ button:disabled {
     color: #cf222e;
 }
 
+.tool.interrupted .tool-icon {
+    color: #6e7781;
+}
+
 .tool-title {
     color: #1f2328;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -304,6 +308,70 @@ button:disabled {
 
 .tool-empty {
     margin: 4px 0;
+}
+
+/* ── AskUserQuestion 提问表单 ── */
+
+.question-form {
+    margin: 6px 0;
+    padding: 10px 12px;
+    border: 1px solid #54aeff;
+    border-radius: 6px;
+    background: #f6fbff;
+}
+
+.question-form fieldset {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0 0 10px;
+    padding: 0;
+    border: none;
+}
+
+.question-form legend {
+    margin-bottom: 4px;
+    padding: 0;
+    font-weight: 600;
+}
+
+.question-header {
+    margin-right: 6px;
+    padding: 0 6px;
+    border-radius: 10px;
+    color: #0969da;
+    font-size: 12px;
+    font-weight: 400;
+    background: #ddf4ff;
+}
+
+.question-hint,
+.question-desc {
+    color: #8c959f;
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.question-option {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    cursor: pointer;
+}
+
+.question-custom {
+    margin-top: 2px;
+}
+
+.question-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.question-actions button:first-child {
+    border-color: #0969da;
+    color: #fff;
+    background: #0969da;
 }
 
 .note {

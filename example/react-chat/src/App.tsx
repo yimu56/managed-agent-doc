@@ -12,12 +12,19 @@ import {
 import {
     applyEvent,
     type ChatMessage,
+    interruptRunningTools,
     mergeUsage,
     type Part,
+    type PendingQuestion,
+    type QuestionField,
+    type QuestionReply,
     type StreamEvent,
     type ToolInfo,
     type ToolStatus,
 } from './types';
+
+/** 回答一次提问，失败时抛出错误 */
+type AnswerFn = (requestId: string, reply: QuestionReply) => Promise<void>;
 
 const fmt = (n: number) => n.toLocaleString('zh-CN');
 
@@ -55,15 +62,142 @@ function MessageFooter({ message: m }: { message: ChatMessage }) {
     );
 }
 
-const TOOL_ICON: Record<ToolStatus, string> = { running: '⋯', done: '✓', failed: '✗' };
+const TOOL_ICON: Record<ToolStatus, string> = {
+    running: '⋯',
+    done: '✓',
+    failed: '✗',
+    interrupted: '■',
+};
 
 function formatDuration(ms: number): string {
     return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** 一道题的作答状态：勾选的选项与自己填写的内容 */
+interface FieldState {
+    picked: string[];
+    custom: string;
+}
+
+const EMPTY_FIELD: FieldState = { picked: [], custom: '' };
+
+/** 单选题取自己填写的内容或勾选的那一项；多选题两者都带上。都没有时不传，SDK 回传「未回答」 */
+function fieldAnswer(field: QuestionField, state: FieldState): string | string[] | undefined {
+    const custom = state.custom.trim();
+    if (field.multiSelect) {
+        const values = custom ? [...state.picked, custom] : state.picked;
+        return values.length > 0 ? values : undefined;
+    }
+    return custom || state.picked[0];
+}
+
+/** AskUserQuestion 的提问表单：每道题可以勾选选项，也可以自己填写 */
+function QuestionForm({ question, onAnswer }: { question: PendingQuestion; onAnswer: AnswerFn }) {
+    const [fields, setFields] = useState<Record<string, FieldState>>({});
+    const [sending, setSending] = useState(false);
+    const stateOf = (key: string): FieldState => fields[key] ?? EMPTY_FIELD;
+    const update = (key: string, patch: Partial<FieldState>) =>
+        setFields((all) => ({ ...all, [key]: { ...(all[key] ?? EMPTY_FIELD), ...patch } }));
+
+    function toggle(field: QuestionField, label: string) {
+        const { picked } = stateOf(field.key);
+        if (!field.multiSelect) {
+            update(field.key, { picked: [label], custom: '' });
+        } else {
+            update(field.key, {
+                picked: picked.includes(label)
+                    ? picked.filter((p) => p !== label)
+                    : [...picked, label],
+            });
+        }
+    }
+
+    async function reply(r: QuestionReply) {
+        setSending(true);
+        try {
+            await onAnswer(question.requestId, r);
+        } finally {
+            setSending(false);
+        }
+    }
+
+    function submit() {
+        const answers: Record<string, string | string[]> = {};
+        for (const field of question.questions) {
+            const answer = fieldAnswer(field, stateOf(field.key));
+            if (answer !== undefined) {
+                answers[field.key] = answer;
+            }
+        }
+        reply({ type: 'submit', answers });
+    }
+
+    return (
+        <div className="question-form">
+            {question.questions.map((field) => {
+                const state = stateOf(field.key);
+                return (
+                    <fieldset key={field.key} disabled={sending}>
+                        <legend>
+                            {field.header && (
+                                <span className="question-header">{field.header}</span>
+                            )}
+                            {field.question}
+                            {field.multiSelect && <span className="question-hint">（可多选）</span>}
+                        </legend>
+                        {field.options.map((option) => (
+                            <label key={option.label} className="question-option">
+                                <input
+                                    type={field.multiSelect ? 'checkbox' : 'radio'}
+                                    name={`${question.requestId}-${field.key}`}
+                                    checked={state.picked.includes(option.label)}
+                                    onChange={() => toggle(field, option.label)}
+                                />
+                                <span>{option.label}</span>
+                                {option.description && (
+                                    <span className="question-desc">{option.description}</span>
+                                )}
+                            </label>
+                        ))}
+                        <input
+                            className="question-custom"
+                            placeholder={field.options.length > 0 ? '其他，自己填写' : '填写回答'}
+                            value={state.custom}
+                            onChange={(e) =>
+                                update(field.key, {
+                                    custom: e.target.value,
+                                    // 单选题填写内容后取消勾选，避免两个回答并存
+                                    ...(field.multiSelect ? {} : { picked: [] }),
+                                })
+                            }
+                        />
+                    </fieldset>
+                );
+            })}
+            <div className="question-actions">
+                <button type="button" onClick={submit} disabled={sending}>
+                    提交
+                </button>
+                <button type="button" onClick={() => reply({ type: 'skip' })} disabled={sending}>
+                    跳过
+                </button>
+            </div>
+        </div>
+    );
+}
+
 /** 工具调用：折叠时一行显示状态、工具名、简述、耗时；展开看输入与输出 */
-function ToolCall({ tool }: { tool: ToolInfo }) {
+function ToolCall({ tool, onAnswer }: { tool: ToolInfo; onAnswer: AnswerFn }) {
     const status = tool.status ?? 'running';
+    return (
+        <>
+            <ToolDetails tool={tool} status={status} />
+            {tool.question && <QuestionForm question={tool.question} onAnswer={onAnswer} />}
+        </>
+    );
+}
+
+function ToolDetails({ tool, status }: { tool: ToolInfo; status: ToolStatus }) {
     return (
         <details className={`tool ${status}`}>
             <summary>
@@ -93,7 +227,7 @@ function ToolCall({ tool }: { tool: ToolInfo }) {
     );
 }
 
-function MessagePart({ part }: { part: Part }) {
+function MessagePart({ part, onAnswer }: { part: Part; onAnswer: AnswerFn }) {
     switch (part.kind) {
         case 'text':
             // react-markdown 默认不渲染原始 HTML，回复内容可以直接交给它
@@ -106,7 +240,7 @@ function MessagePart({ part }: { part: Part }) {
                 </details>
             );
         case 'tool':
-            return <ToolCall tool={part} />;
+            return <ToolCall tool={part} onAnswer={onAnswer} />;
     }
 }
 
@@ -197,7 +331,13 @@ export function App() {
     }
 
     function onEvent(event: StreamEvent) {
-        if (event.type === 'text' || event.type === 'thought' || event.type === 'tool') {
+        if (
+            event.type === 'text' ||
+            event.type === 'thought' ||
+            event.type === 'tool' ||
+            event.type === 'question' ||
+            event.type === 'question_end'
+        ) {
             patchLast((m) => ({ ...m, parts: applyEvent(m.parts, event) }));
         } else if (event.type === 'usage') {
             // 收到 usage_update 就刷新当前气泡上的用量
@@ -245,7 +385,21 @@ export function App() {
         } catch (e) {
             patchLast((m) => ({ ...m, note: (e as Error).message }));
         } finally {
+            patchLast((m) => ({ ...m, parts: interruptRunningTools(m.parts) }));
             setBusy(false);
+        }
+    }
+
+    /** 回答提问。表单由服务端推来的 question_end 收起 */
+    async function answer(requestId: string, reply: QuestionReply) {
+        setError('');
+        try {
+            await api(
+                `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(requestId)}`,
+                reply,
+            );
+        } catch (e) {
+            setError((e as Error).message);
         }
     }
 
@@ -336,7 +490,7 @@ export function App() {
                                     : m.parts.map((p, j) => (
                                           // 片段同样只追加不重排
                                           // biome-ignore lint/suspicious/noArrayIndexKey: 见上
-                                          <MessagePart key={j} part={p} />
+                                          <MessagePart key={j} part={p} onAnswer={answer} />
                                       ))}
                                 {m.parts.length === 0 && busy && i === messages.length - 1 && '…'}
                                 {m.note && <div className="note">{m.note}</div>}

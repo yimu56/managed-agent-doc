@@ -773,6 +773,7 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `input` | `str \| list` | 传字符串时 SDK 包成 `[{"type": "text", "text": ...}]`；传 list 支持多模态，见[下节](#多模态输入) |
 | `opts.on_chunk` | `Callable` | 流式增量回调 |
 | `opts.cancel_event` | `asyncio.Event` | 置位时向服务端发取消 |
+| `opts.on_question` | `Callable[[QuestionRequest], Awaitable[QuestionAnswer]]` | Agent 向用户提问时触发，返回用户的回答，见[下节](#向用户提问) |
 | `opts.trace_id` | `str \| None` | 本轮 trace id（32 位小写 hex，非全 0）；不传时 SDK 自生成，格式不合法抛 `ValidationError` |
 | `opts.telemetry` | `TurnTelemetryOpts \| None` | 本轮上报上下文，见[§ 上报](#上报) |
 
@@ -836,6 +837,59 @@ def on_chunk(n):
 res = await session.prompt("你好", PromptOpts(on_chunk=on_chunk))
 print("".join(text), res.stop_reason)
 ```
+
+### 向用户提问
+
+模型调用 `AskUserQuestion` 工具时，Agent 会暂停本轮，等待用户回答。SDK 把提问交给
+`opts.on_question`，用它的返回值回复 Agent。不传 `on_question` 时 SDK 一律回复跳过。
+
+**`QuestionRequest`**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `tool_call_id` | `str \| None` | 与流式通知里 `AskUserQuestion` 工具调用的 `tool_call_id` 相同 |
+| `questions` | `list[QuestionItem]` | 题目，通常 1～4 道 |
+
+**`QuestionItem`**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `key` | `str` | 作答键：`q_0`、`q_1`……按题目顺序编号 |
+| `question` | `str` | 题目文本；模型没填时依次取 `header`、`Q1` 这样的序号 |
+| `header` | `str \| None` | 题目的简短标签 |
+| `options` | `list[QuestionOption]` | 选项（`label` 与可选的 `description`）。为空时这道题只能由用户直接输入文字 |
+| `multi_select` | `bool` | 是否允许多选 |
+
+**`QuestionAnswer`**
+
+| 取值 | 说明 |
+|------|------|
+| `QuestionAnswer(type="submit", answers=...)` | 提交回答。`answers` 以 `key` 为键，单选题给字符串，多选题给字符串列表；用户也可以直接输入文字。没有出现在 `answers` 里、或者内容为空的题，SDK 回传 `未回答` |
+| `QuestionAnswer(type="skip")` | 用户不回答，Agent 用已有信息继续本轮 |
+
+```python
+from managed_agent_sdk import PromptOpts, QuestionAnswer, QuestionRequest
+
+async def on_question(req: QuestionRequest) -> QuestionAnswer:
+    # 展示表单，等用户提交
+    answers = await show_question_form(req.questions)
+    if answers is None:
+        return QuestionAnswer(type="skip")
+    return QuestionAnswer(type="submit", answers=answers)
+
+res = await session.prompt("帮我规划一个项目", PromptOpts(on_question=on_question))
+```
+
+- 本轮结束或被停止（`cancel_event` 置位、`prompt()` 所在 task 被取消）时，回调所在的 task
+  会被取消，回调里的 `await` 抛出 `asyncio.CancelledError`。
+- 回调抛异常，或返回的回答不合法（不是 `QuestionAnswer`、`answers` 里有不存在的键、值类型
+  不对、单选题给了多个值），SDK 向服务端发取消，`prompt()` 抛出该异常（回答不合法时是
+  `ValidationError`）。
+- 等待用户回答的时间不计入 `cloud_task_stream_idle` 的无响应时长。
+- 提问请求丢失（下发时 SSE 流正好断开）时，SDK 按同一轮 `AskUserQuestion` 工具调用的输入
+  向用户提问：收到这个工具调用约 1.5 秒后仍没收到提问请求，就用工具调用里的题目调用
+  `on_question`。同一次提问只调用一次 `on_question`。协议细节见
+  [ACP 文档 §4.8.1](../acp/README.md#481-_codebuddyaiquestion)。
 
 ### 多模态输入
 
@@ -1597,7 +1651,7 @@ SDK 自动上报以下事件：
 |------|---------|---------|
 | `cloud_task_query_send` | 实际发送 `prompt` 前 | `sandbox_connect_duration_ms`（仅本轮发生建连时） |
 | `cloud_task_first_token` | 收到第一个非空回复片段 | `ttft_ms` |
-| `cloud_task_stream_idle` | 连续 2 分钟无响应数据，每轮最多一次 | — |
+| `cloud_task_stream_idle` | 连续 2 分钟无响应数据（等待用户回答提问的时间不计入），每轮最多一次 | — |
 | `cloud_task_turn_complete` | 本轮成功、取消或失败结束 | `status`、`finish_reason`、`turn_duration_ms`、`e2e_duration_ms`、`error_code`、`http_status_code` |
 | `cloud_task_acp_post` | 每次 ACP POST 完成或失败 | `acp_method`、`duration_ms`、`http_status_code`、`error_code` |
 | `cloud_task_acp_sse_connect` | 每次 ACP SSE 建连或重连 | `duration_ms`、`http_status_code`、`reconnect`、`error_code` |
@@ -1688,6 +1742,8 @@ SDK 自动上报以下事件：
 ### 入参类型（`dataclass`，snake_case）
 
 `CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`
+
+向用户提问（见 [§ 向用户提问](#向用户提问)）：`QuestionRequest`、`QuestionItem`、`QuestionOption`、`QuestionAnswer`
 
 目录资源查询：`ListConnectorsOpts`、`ListSkillsOpts`、`ListExpertsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
 

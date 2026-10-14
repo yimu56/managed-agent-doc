@@ -90,6 +90,8 @@ print(text)
 
 流式内容与终局结果分两条通道，这是 ACP 的协议设计。
 
+模型调用 `AskUserQuestion` 工具向用户提问时，SDK 把提问交给 `PromptOpts(on_question=...)`，用它返回的回答（提交或跳过）回复 Agent；不传时 SDK 回复跳过。详见 [API 参考 · 向用户提问](./api.md#向用户提问)。
+
 ## 核心对象
 
 | 对象 | 职责 |

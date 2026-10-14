@@ -26,7 +26,12 @@ npm run dev
 
 回复按 Markdown 渲染（含表格）。思考过程和工具调用默认折叠：工具调用折叠时
 显示状态、工具名、简述（命令、文件路径等）和耗时，展开可看输入参数与输出，
-单个字段超过 4000 字会截断。历史消息里没有思考过程。
+单个字段超过 4000 字会截断。本轮停止或出错时还没做完的工具调用显示为已中断（■）。
+历史消息里没有思考过程。
+
+Agent 调用 `AskUserQuestion` 工具提问时，对应的工具调用下方会出现提问表单：每道题
+可以勾选选项，也可以自己填写，然后「提交」或「跳过」。点「停止」会结束本轮并收起
+表单。历史消息里这个工具调用的简述是各题题面，展开后在输出里看到当时的回答。
 
 ## 为什么要经过本地服务
 
@@ -53,6 +58,7 @@ SDK 需要用 SecretKey 签名，只能在 Node 里运行，不能放进浏览�
 | 切换会话加载历史 | `client.sessions.get()` → `session.messages()`，含 `TOOL` 事件 |
 | 发送消息 | `session.prompt(text, { onChunk, signal })`，回复文本在 `onChunk` 里 |
 | 回复、思考过程、工具调用 | `onChunk` 中的 `agent_message_chunk` / `agent_thought_chunk` / `tool_call` 与 `tool_call_update` |
+| 提问表单、提交与跳过 | `session.prompt()` 的 `onQuestion` 回调：提问经 SSE 推给页面，页面作答后由 `POST /api/sessions/:id/questions/:requestId` 交回回调；回调的 `signal` 中止时收起表单 |
 | 停止 | `session.cancel()` |
 | 助手气泡底部的用量（对话中实时刷新） | `onChunk` 中的 `usage_update`，经 `readUsageUpdate()` 读取服务端扩展字段；本轮结束再合并 `prompt()` 返回值的 `usage` 与 `traceId` |
 | 历史回复的用量 | `session.messages()` 中一轮收尾的 `ASSISTANT` 事件带的 `Message.TokenUsage` |

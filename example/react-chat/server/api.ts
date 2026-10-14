@@ -5,11 +5,14 @@
  * 中转：页面把凭证放在请求头里发过来，这里用它创建 `ManagedAgentClient`。
  * 服务只监听 127.0.0.1，凭证不出本机，也不写日志。
  */
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
     AuthError,
     CloudAgentError,
     ManagedAgentClient,
+    type QuestionAnswer,
+    type QuestionRequest,
     readUsageUpdate,
     type Session,
     type SessionNotification,
@@ -17,16 +20,25 @@ import {
 import {
     applyEvent,
     type ChatMessage,
+    interruptRunningTools,
     type StreamEvent,
     type ToolInfo,
     type ToolStatus,
 } from '../src/types.ts';
+
+/** 等待页面作答的提问 */
+interface PendingAnswer {
+    sessionId: string;
+    resolve: (answer: QuestionAnswer) => void;
+}
 
 interface ClientEntry {
     secretKey: string;
     client: ManagedAgentClient;
     /** 会话对象带着数据面连接，缓存起来复用，避免每轮重新建连 */
     sessions: Map<string, Promise<Session>>;
+    /** 按 requestId 登记的待答提问，只能由同一组凭证作答 */
+    questions: Map<string, PendingAnswer>;
 }
 
 interface Ctx {
@@ -61,6 +73,7 @@ function entryFor(req: IncomingMessage): ClientEntry {
         secretKey,
         client: new ManagedAgentClient({ credentials: { secretId, secretKey } }),
         sessions: new Map(),
+        questions: new Map(),
     };
     clients.set(secretId, entry);
     return entry;
@@ -172,8 +185,22 @@ function describeInput(raw: unknown): Pick<ToolInfo, 'input' | 'detail'> {
     }
     const record = value as Record<string, unknown>;
     const key = DETAIL_KEYS.find((k) => typeof record[k] === 'string' && record[k]);
-    const detail = key ? (record[key] as string).split('\n')[0].slice(0, 80) : undefined;
+    const detail = key
+        ? (record[key] as string).split('\n')[0].slice(0, 80)
+        : questionsDetail(record.questions);
     return { input: clip(JSON.stringify(value, null, 2)), detail };
+}
+
+/** AskUserQuestion 的输入：用各题题面作简述 */
+function questionsDetail(questions: unknown): string | undefined {
+    if (!Array.isArray(questions)) {
+        return undefined;
+    }
+    const texts = questions
+        .map((q) => (q && typeof q === 'object' ? (q as Record<string, unknown>) : {}))
+        .map((q) => (typeof q.question === 'string' ? q.question : q.header))
+        .filter((t): t is string => typeof t === 'string' && t.length > 0);
+    return texts.length > 0 ? texts.join('；').slice(0, 80) : undefined;
 }
 
 /**
@@ -265,6 +292,11 @@ async function listMessages({ entry, params: [sessionId] }: Ctx) {
             });
         }
     }
+    // 页面只在本页没有进行中的一轮时加载历史，历史里的每一轮都已结束。
+    // 同一会话正在别的页面运行的情况示例不处理
+    for (const m of out) {
+        m.parts = interruptRunningTools(m.parts);
+    }
     return out;
 }
 
@@ -328,8 +360,48 @@ function toStreamEvent(
 }
 
 /**
+ * Agent 调用 AskUserQuestion 工具时 SDK 调用这里：把提问推给页面，等页面经
+ * `POST /sessions/:id/questions/:requestId` 作答。`signal` 中止表示本轮已结束或
+ * 被停止，这时收起页面上的表单。
+ */
+function askPage(
+    entry: ClientEntry,
+    sessionId: string,
+    send: (event: StreamEvent) => void,
+    request: QuestionRequest,
+    signal: AbortSignal,
+): Promise<QuestionAnswer> {
+    return new Promise((resolve, reject) => {
+        const requestId = randomUUID();
+        const finish = () => {
+            entry.questions.delete(requestId);
+            signal.removeEventListener('abort', onAbort);
+            send({ type: 'question_end', requestId });
+        };
+        const onAbort = () => {
+            finish();
+            reject(signal.reason);
+        };
+        entry.questions.set(requestId, {
+            sessionId,
+            resolve: (answer) => {
+                finish();
+                resolve(answer);
+            },
+        });
+        signal.addEventListener('abort', onAbort, { once: true });
+        send({
+            type: 'question',
+            requestId,
+            toolCallId: request.toolCallId,
+            questions: request.questions,
+        });
+    });
+}
+
+/**
  * 发送消息，以 SSE 流式返回 `StreamEvent`（见 src/types.ts）：
- * 回复文本、思考过程、工具调用，最后是一条 done 或 error。
+ * 回复文本、思考过程、工具调用、提问，最后是一条 done 或 error。
  */
 async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
     const { text } = await readJson(req);
@@ -346,7 +418,12 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
         }
     });
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const send = (event: StreamEvent) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+    const send = (event: StreamEvent) => {
+        // 浏览器断开后不再写
+        if (!res.writableEnded && !res.destroyed) {
+            res.write(`data: ${JSON.stringify(event)}\n\n`);
+        }
+    };
     const toolStarts = new Map<string, number>();
 
     try {
@@ -359,6 +436,7 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
                     send(event);
                 }
             },
+            onQuestion: (request, signal) => askPage(entry, sessionId, send, request, signal),
         });
         send({
             type: 'done',
@@ -373,6 +451,37 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
         }
     }
     res.end();
+}
+
+/** 回答 Agent 的提问：提交（answers 以 q_0、q_1 为键）或跳过 */
+async function answerQuestion({ req, entry, params: [sessionId, requestId] }: Ctx) {
+    const pending = entry.questions.get(requestId);
+    if (!pending || pending.sessionId !== sessionId) {
+        throw new HttpError(404, '这个提问已经结束');
+    }
+    const body = await readJson(req);
+    if (body.type === 'skip') {
+        pending.resolve({ type: 'skip' });
+    } else if (body.type === 'submit' && isAnswers(body.answers)) {
+        // 作答键与单选、多选是否匹配由 SDK 校验，不匹配时本轮以 ValidationError 结束
+        pending.resolve({ type: 'submit', answers: body.answers });
+    } else {
+        throw new HttpError(400, '回答的格式不对');
+    }
+    return { ok: true };
+}
+
+function isAnswers(value: unknown): value is Record<string, string | string[]> {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Object.values(value).every(
+            (v) =>
+                typeof v === 'string' ||
+                (Array.isArray(v) && v.every((item) => typeof item === 'string')),
+        )
+    );
 }
 
 /** 停止生成。取消后服务端回的 stopReason 可能是 cancelled 也可能是 end_turn，页面以自己的标记为准 */
@@ -391,6 +500,7 @@ const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
     ['GET', /^\/sessions\/([^/]+)\/messages$/, listMessages],
     ['POST', /^\/sessions\/([^/]+)\/prompt$/, prompt],
     ['POST', /^\/sessions\/([^/]+)\/cancel$/, cancel],
+    ['POST', /^\/sessions\/([^/]+)\/questions\/([^/]+)$/, answerQuestion],
 ];
 
 function describe(err: unknown) {

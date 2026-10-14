@@ -1,6 +1,7 @@
 /** 页面与本地服务共用的消息结构。 */
 
-export type ToolStatus = 'running' | 'done' | 'failed';
+/** `interrupted`：本轮已结束（停止、出错），工具调用却没有收到结束状态 */
+export type ToolStatus = 'running' | 'done' | 'failed' | 'interrupted';
 
 /** 工具调用的展示信息。除 id 外都可能缺失，流式更新时逐步补齐 */
 export interface ToolInfo {
@@ -15,7 +16,31 @@ export interface ToolInfo {
     /** 输出文本 */
     output?: string;
     durationMs?: number;
+    /** AskUserQuestion 工具等待用户回答时存在，回答完或本轮结束后清除 */
+    question?: PendingQuestion;
 }
+
+/** Agent 提问里的一道题，字段同 SDK 的 `QuestionItem` */
+export interface QuestionField {
+    /** 作答键：q_0、q_1…… */
+    key: string;
+    question: string;
+    header?: string;
+    options: { label: string; description?: string }[];
+    multiSelect: boolean;
+}
+
+/** 等待用户回答的一次提问 */
+export interface PendingQuestion {
+    /** 本地服务分配的编号，作答时带上 */
+    requestId: string;
+    questions: QuestionField[];
+}
+
+/** 页面提交给本地服务的回答，字段同 SDK 的 `QuestionAnswer` */
+export type QuestionReply =
+    | { type: 'submit'; answers: Record<string, string | string[]> }
+    | { type: 'skip' };
 
 /** 一条助手消息由多个片段按到达顺序组成 */
 export type Part =
@@ -66,6 +91,10 @@ export type StreamEvent =
     | ({ type: 'tool' } & ToolInfo)
     /** 收到 usage_update 通知：一轮里可能有多次，每次是最新值 */
     | ({ type: 'usage' } & Usage)
+    /** Agent 向用户提问，挂到 toolCallId 对应的工具调用上 */
+    | ({ type: 'question'; toolCallId?: string } & PendingQuestion)
+    /** 提问结束：已回答、已跳过或本轮已结束 */
+    | { type: 'question_end'; requestId: string }
     | ({ type: 'done' } & TurnInfo)
     | { type: 'error'; message: string; requestId?: string };
 
@@ -99,5 +128,37 @@ export function applyEvent(parts: Part[], event: StreamEvent): Part[] {
         }
         return parts.map((p, i) => (i === index ? { ...p, ...changed } : p));
     }
+    if (event.type === 'question') {
+        const { type: _, toolCallId, ...question } = event;
+        // 提问可能比 tool_call 通知先到，这时先建一个工具调用，后续通知按 id 合并进来
+        const id = toolCallId ?? question.requestId;
+        const index = parts.findIndex((p) => p.kind === 'tool' && p.id === id);
+        if (index < 0) {
+            return [
+                ...parts,
+                { kind: 'tool', id, title: 'AskUserQuestion', status: 'running', question },
+            ];
+        }
+        return parts.map((p, i) => (i === index ? { ...p, question } : p));
+    }
+    if (event.type === 'question_end') {
+        return parts.map((p) =>
+            p.kind === 'tool' && p.question?.requestId === event.requestId
+                ? { ...p, question: undefined }
+                : p,
+        );
+    }
     return parts;
+}
+
+/**
+ * 本轮结束后把仍在运行的工具调用标为已中断。停止生成时服务端不再为没做完的工具调用
+ * 发结束状态，历史记录里它们也停在 PENDING / IN_PROGRESS。
+ */
+export function interruptRunningTools(parts: Part[]): Part[] {
+    return parts.map((p) =>
+        p.kind === 'tool' && (p.status ?? 'running') === 'running'
+            ? { ...p, status: 'interrupted', question: undefined }
+            : p,
+    );
 }
