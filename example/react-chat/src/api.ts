@@ -1,9 +1,25 @@
 /** 页面调用本地 /api 的封装。凭证只存在 sessionStorage，关掉标签页即清除。 */
 import type { StreamEvent } from './types';
 
-export interface Credentials {
+export type Backend = 'capi' | 'openapi';
+
+/** 云 API 凭证（腾讯云 SecretId / SecretKey，TC3 签名） */
+export interface CapiForm {
     secretId: string;
     secretKey: string;
+}
+
+/** OpenAPI 凭证（WorkBuddy 企业 ID + API key；ck_ / pt_ 前缀的鉴权方式由 SDK 按前缀处理） */
+export interface OpenApiForm {
+    enterpriseId: string;
+    apiKey: string;
+}
+
+/** 两种接入方式的凭证各存一份草稿，切换接入方式时不丢已填内容 */
+export interface Credentials {
+    backend: Backend;
+    capi: CapiForm;
+    openapi: OpenApiForm;
 }
 
 export interface Item {
@@ -13,13 +29,24 @@ export interface Item {
 
 const STORAGE_KEY = 'managed-agent-demo:credentials';
 
+const EMPTY: Credentials = {
+    backend: 'capi',
+    capi: { secretId: '', secretKey: '' },
+    openapi: { enterpriseId: '', apiKey: '' },
+};
+
 let current: Credentials = loadCredentials();
 
 export function loadCredentials(): Credentials {
     try {
-        return JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? '') as Credentials;
+        const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? '') as Partial<Credentials>;
+        return {
+            backend: saved.backend === 'openapi' ? 'openapi' : 'capi',
+            capi: { ...EMPTY.capi, ...saved.capi },
+            openapi: { ...EMPTY.openapi, ...saved.openapi },
+        };
     } catch {
-        return { secretId: '', secretKey: '' };
+        return EMPTY;
     }
 }
 
@@ -28,12 +55,23 @@ export function setCredentials(credentials: Credentials) {
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify(credentials));
 }
 
+/** 当前接入方式填完了凭证 */
+export function credentialsFilled(c: Credentials): boolean {
+    return c.backend === 'openapi'
+        ? Boolean(c.openapi.enterpriseId && c.openapi.apiKey)
+        : Boolean(c.capi.secretId && c.capi.secretKey);
+}
+
 function headers(): HeadersInit {
-    return {
-        'content-type': 'application/json',
-        'x-secret-id': current.secretId,
-        'x-secret-key': current.secretKey,
-    };
+    const base: Record<string, string> = { 'content-type': 'application/json' };
+    if (current.backend === 'openapi') {
+        base['x-enterprise-id'] = current.openapi.enterpriseId;
+        base['x-api-key'] = current.openapi.apiKey;
+    } else {
+        base['x-secret-id'] = current.capi.secretId;
+        base['x-secret-key'] = current.capi.secretKey;
+    }
+    return base;
 }
 
 function errorText(body: { message?: string; requestId?: string }) {

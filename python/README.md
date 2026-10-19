@@ -1,6 +1,6 @@
 # managed-agent-sdk（Python）
 
-Managed Agent SDK 的 Python 实现。控制面走腾讯云 API，数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
+Managed Agent SDK 的 Python 实现。控制面支持腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI（OAuth2），数据面使用 ACP 协议；SDK 自动获取并缓存数据面凭证。
 
 Node 版见 [Node.js SDK](../node/README.md)，两侧 API 语义一致。
 
@@ -16,12 +16,46 @@ pip install managed-agent-sdk
 
 ## 凭证
 
-从环境变量读取，或在构造时显式传入：
+### 腾讯云 API
+
+默认使用腾讯云 API。从环境变量读取凭证，或通过 `ClientOpts.credentials` 显式传入：
 
 ```bash
 export TENCENTCLOUD_SECRET_ID=你的SecretId
 export TENCENTCLOUD_SECRET_KEY=你的SecretKey
 ```
+
+### WorkBuddy OpenAPI
+
+设置开放平台应用凭证（API key 与企业 ID）：
+
+```bash
+export WORKBUDDY_ENTERPRISE_ID=你的企业ID
+export WORKBUDDY_API_KEY=你的APIKey
+```
+
+通过 `ClientOpts(openapi=OpenApiOpts())` 选择 OpenAPI；省略的字段从上述环境变量读取：
+
+```python
+import asyncio
+
+from managed_agent_sdk import ClientOpts, ManagedAgentClient, OpenApiOpts
+
+
+async def main() -> None:
+    async with ManagedAgentClient(ClientOpts(openapi=OpenApiOpts())) as client:
+        models = await client.models.list()
+        print(models.items)
+
+
+asyncio.run(main())
+```
+
+服务地址固定在 SDK 内，不支持配置。每个控制面请求带 `X-Api-Key` 头；`enterprise_id` 与
+`api_key` 可显式传入，省略时读上述环境变量，缺任何一项都在构造客户端时抛错。
+
+OpenAPI 使用相同的 Agent、Version、Session 和目录方法，出参保持 PascalCase。
+传入 `openapi` 后，`credentials`、`region`、`endpoint`、`api_version`、`language` 不参与控制面请求；同时传入 `proxy` 会抛出 `ValidationError`。`transport` 可配置 OpenAPI 与 ACP 的 HTTP 传输层。
 
 ## 快速开始
 
@@ -97,9 +131,9 @@ print(text)
 | 对象 | 职责 |
 | --- | --- |
 | `ManagedAgentClient` | 入口，持有 `agents` / `sessions` / `models` / `connectors` / `skills` / `experts` |
-| `Agent` | 单个 Agent，持有 `versions` / `sessions` / `a2a` / `external_agents` |
-| `Version` | 版本（不可变配置快照） |
-| `Session` | 会话，控制面元信息 + ACP 数据面对话 |
+| `Agent` | 单个 Agent，持有 `versions` / `sessions` / `a2a` / `external_agents`；`info()` 读取最新数据 |
+| `Version` | 版本；`info()` 读取最新数据 |
+| `Session` | 会话，控制面查询 + ACP 数据面对话；`info()` 读取最新数据 |
 | `ManifestBuilder` | 流式构造 Agent 配置清单 |
 
 ## 目录资源（连接器 / 技能 / 专家）
@@ -142,7 +176,7 @@ agent = await client.agents.create(
 **改绑定直接传最终集合**，服务端按它做全量覆盖：
 
 ```python
-mft = version.manifest_dict()
+mft = json.loads((await version.info()).get("Manifest") or "{}")
 mft["system_prompt"] = "改点东西"
 await version.update(
     UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"])
@@ -163,16 +197,31 @@ await version.update(UpdateVersionOpts(connector_ids=[]))   # 解绑全部
 
 创建版本不等于对外生效，需再调 `agent.update_routing()` 切流。
 
+## 实例与数据
+
+`client.agents.get()` / `agent.versions.get()` / `client.sessions.get()` 返回实例，用来执行操作；
+实例不缓存数据。读取最新数据用 `info()`，每次调用都请求接口：
+
+```python
+agent = await client.agents.get(agent_id)        # Agent 实例
+info = await agent.info()                         # AgentInfo，最新数据
+
+version = await agent.versions.get(version_id)   # Version 实例
+detail = await version.info()                     # VersionInfo，含 Manifest
+```
+
+写操作（`update` / `update_routing` / `a2a.update` / `migrate`）返回服务端出参。
+
 ## 两条约定
 
 **入参 snake_case，出参 PascalCase。** 出参原样透传云 API 字段名，便于对照官方文档排查：
 
 ```python
-agent.snapshot["AgentId"]        # 出参保持云 API 形态
-agent.snapshot.get("Manifest")   # 可选字段用 get()，snapshot 是 TypedDict
+info["AgentId"]            # 出参保持云 API 形态
+detail.get("Manifest")     # 可选字段用 get()，出参是 TypedDict
 ```
 
-**不做控制面自动重试。** `Create*` 类接口非幂等且服务端不提供 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并产生真实费用。异常上的 `retryable` 字段仅作信息提示。
+**控制面重试。** 控制面失败直接抛出异常，不做自动重试。`Create*` 类接口非幂等且服务端不提供 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并产生真实费用。异常上的 `retryable` 字段仅作信息提示。
 
 唯一例外是 ACP 断线重连（`Last-Event-ID` 断点续传，不重放 prompt），那是连接层状态恢复。
 
@@ -199,11 +248,12 @@ except CapiError as e:
 
 ### A2A skills 要从 Manifest 读
 
-`agent.a2a.get()` 的返回**不含 skills**，读技能清单需要绕道版本快照：
+`agent.info()` 返回的 `A2AConfig` **不含 skills**，读技能清单需要读取版本的 Manifest：
 
 ```python
 v = await agent.versions.get(default_version_id)
-skills = v.manifest_dict().get("a2a", {}).get("skills")
+manifest = json.loads((await v.info()).get("Manifest") or "{}")
+skills = manifest.get("a2a", {}).get("skills")
 ```
 
 ### 外部 A2A 凭证无法轮换

@@ -3,7 +3,9 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
     api,
+    type Backend,
     type Credentials,
+    credentialsFilled,
     type Item,
     loadCredentials,
     setCredentials,
@@ -258,6 +260,13 @@ export function App() {
     const stopped = useRef(false);
     const bottom = useRef<HTMLDivElement>(null);
 
+    // 切换接入方式：当前连接属于另一种凭证，回到未连接状态
+    useEffect(() => {
+        setConnected(false);
+        setAgents([]);
+        setAgentId('');
+    }, [credentials.backend]);
+
     // 切换 Agent：加载它的会话列表
     useEffect(() => {
         setSessions([]);
@@ -422,21 +431,75 @@ export function App() {
     return (
         <div className="app">
             <header className="topbar">
-                <input
-                    placeholder="SecretId"
-                    value={credentials.secretId}
-                    onChange={(e) => setForm({ ...credentials, secretId: e.target.value.trim() })}
-                />
-                <input
-                    type="password"
-                    placeholder="SecretKey"
-                    value={credentials.secretKey}
-                    onChange={(e) => setForm({ ...credentials, secretKey: e.target.value.trim() })}
-                />
+                <select
+                    className="backend"
+                    value={credentials.backend}
+                    onChange={(e) =>
+                        setForm({ ...credentials, backend: e.target.value as Backend })
+                    }
+                >
+                    <option value="capi">云 API</option>
+                    <option value="openapi">OpenAPI</option>
+                </select>
+                {credentials.backend === 'capi' ? (
+                    <>
+                        <input
+                            placeholder="SecretId"
+                            value={credentials.capi.secretId}
+                            onChange={(e) =>
+                                setForm({
+                                    ...credentials,
+                                    capi: { ...credentials.capi, secretId: e.target.value.trim() },
+                                })
+                            }
+                        />
+                        <input
+                            type="password"
+                            placeholder="SecretKey"
+                            value={credentials.capi.secretKey}
+                            onChange={(e) =>
+                                setForm({
+                                    ...credentials,
+                                    capi: { ...credentials.capi, secretKey: e.target.value.trim() },
+                                })
+                            }
+                        />
+                    </>
+                ) : (
+                    <>
+                        <input
+                            placeholder="企业 ID"
+                            value={credentials.openapi.enterpriseId}
+                            onChange={(e) =>
+                                setForm({
+                                    ...credentials,
+                                    openapi: {
+                                        ...credentials.openapi,
+                                        enterpriseId: e.target.value.trim(),
+                                    },
+                                })
+                            }
+                        />
+                        <input
+                            type="password"
+                            placeholder="API key（ck_ / pt_ 前缀）"
+                            value={credentials.openapi.apiKey}
+                            onChange={(e) =>
+                                setForm({
+                                    ...credentials,
+                                    openapi: {
+                                        ...credentials.openapi,
+                                        apiKey: e.target.value.trim(),
+                                    },
+                                })
+                            }
+                        />
+                    </>
+                )}
                 <button
                     type="button"
                     onClick={connect}
-                    disabled={!credentials.secretId || !credentials.secretKey}
+                    disabled={!credentialsFilled(credentials)}
                 >
                     连接
                 </button>

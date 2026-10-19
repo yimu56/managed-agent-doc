@@ -74,9 +74,9 @@ await session.disconnect();
 入参用 camelCase（`agentName` / `versionId`）。**控制面**出参原样透传云 API 字段名，是 PascalCase；
 
 ```ts
-const agent = await client.agents.get('agent-xxx');
-agent.snapshot.AgentId;   // ✅
-agent.snapshot.agentId;   // ❌ 不存在
+const info = await agent.info();
+info.AgentId;   // ✅
+info.agentId;   // ❌ 不存在
 ```
 
 **数据面（ACP）**出参是 camelCase —— `PromptResponse.stopReason`、`SessionNotification` 的
@@ -113,34 +113,6 @@ await client.agents.list({ offset: 40, limit: 20 }); // 正常
 服务端对非页边界的偏移返回错误，SDK 提前拦掉，省一次必然失败的往返。
 省略 `limit` 时按默认的 20 校验边界。按 `MAX_PAGE_LIMIT` 等固定步长翻页
 天然满足该约束。
-
-### 排序
-
-`agents.list()` / `sessions.list()` 支持排序，两者的 `sortBy` 取值不同源：
-
-```ts
-type SortDirection = 'ASC' | 'DESC';               // 默认 DESC
-
-type AgentSortBy   = 'created_at' | 'updated_at';  // 仅支持这两个取值
-type SessionSortBy = 'CREATED_AT' | 'UPDATED_AT' | 'LAST_ACTIVE_AT';  // 大写枚举
-```
-
-不在取值范围内的 `sortBy` 会被服务端忽略并回落默认排序，不报错。
-
-### 过滤
-
-```ts
-interface Filter {
-    name: string;
-    values: string[];
-    /** 完全匹配；缺省走大小写不敏感的子串匹配 */
-    exactMatch?: boolean;
-}
-```
-
-多个 `Filter` 之间是 AND，同一 `Filter` 内多个 `values` 是 OR。
-
-> ⚠️ `name` 拼错时服务端**静默返回空列表**而非报错。查不到数据先核对 filter 名。
 
 ### 逐请求选项
 
@@ -227,13 +199,12 @@ const agent = await client.agents.create({
 
 #### `client.models.list(opts?)`
 
-**入参** `PageOpts & { filters?: Filter[] }`：
+**入参** `PageOpts`：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `offset` | `number` | 起始偏移，默认 0 |
 | `limit` | `number` | 每页条数，默认 20，**上限 100**（超限抛 `ValidationError`） |
-| `filters` | `Filter[]` | 过滤条件 |
 
 **出参**：`Promise<Page<BuiltinModel>>`
 
@@ -286,26 +257,26 @@ const agent = await client.agents.create({
 | `agentId` | `string` | ✅ |
 | `opts` | `RequestOpts` | |
 
-**出参**：`Promise<Agent>`，快照含完整 `AgentInfo`（`RoutingSet` / `A2A*` 齐全）。
+**出参**：`Promise<Agent>`
+
+会请求一次 `DescribeAgent` 确认 Agent 存在，不存在时抛 `NotFoundError`。读取 Agent 数据用
+`agent.info()`。
 
 ### `client.agents.list(opts?)`
 
-**入参**：`PageOpts & SortOpts<AgentSortBy> & { filters?: Filter[] }`
+**入参**：`PageOpts`
 
 | 字段 | 类型 | 默认 |
 |------|------|------|
 | `offset` | `number` | `0` |
 | `limit` | `number` | `20`（上限 100） |
-| `filters` | `Filter[]` | — |
-| `sortBy` | `'created_at' \| 'updated_at'` | 服务端默认（创建时间倒序） |
-| `sortDirection` | `'ASC' \| 'DESC'` | `DESC` |
 
-可用 filter 名：`AgentName`（子串匹配）/ `Model`（精确匹配，命中「最新版本引用该模型」的 Agent）。
+结果按创建时间倒序排列。
 
 **出参**：`Promise<Page<AgentListItem>>`
 
 `AgentListItem` 对齐服务端列表出参 `AgentItem`（不含 `RoutingSet` / `A2AConfig` /
-`ActiveSessionCount`，需要这些字段用 `agents.get(id)`）：
+`ActiveSessionCount`，需要这些字段用 `agent.info()`）：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -342,18 +313,41 @@ for (;;) {
 
 ### Agent 实例属性
 
+Agent 实例用来执行操作，只保存 `agentId`，不缓存 Agent 数据。
+
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `agentId` | `string` | |
-| `agentName` | `string` | |
-| `snapshot` | `AgentInfo` | 完整快照，不发请求 |
-| `routing` | `RoutingItem[]` | 未配置路由时为 `[]` |
 | `versions` | — | §5 |
 | `sessions` | — | §6.2 |
 | `a2a` | — | §8 |
 | `externalAgents` | `AgentExternalAgents` | §9.1 |
 
-`snapshot` 在 `update` / `updateRouting` / `a2a.update` 成功后自动刷新。
+### `agent.info(opts?)`
+
+读取 Agent 的最新数据，每次调用都请求 `DescribeAgent`。
+
+**入参**：`opts?: RequestOpts`
+**出参**：`Promise<AgentInfo>`
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `AgentId` | `string?` | |
+| `AgentName` | `string?` | |
+| `Description` | `string?` | |
+| `AvatarUrl` | `string?` | |
+| `IsDebug` | `boolean?` | |
+| `RoutingSet` | `RoutingItem[]?` | 流量路由；未配置时为 `[]` |
+| `ActiveSessionCount` | `number?` | 活跃会话数；缺省表示服务端未统计（**不等于 0**） |
+| `AccountId` | `string?` | 绑定的 OneID 企业账号 ID |
+| `CreatedTime` | `string?` | |
+| `ModifiedTime` | `string?` | |
+| `A2AConfig` | `A2AConfig?` | A2A 入站配置，见 §8 |
+
+```ts
+const info = await agent.info();
+console.log(info.AgentName, info.RoutingSet);
+```
 
 ### `agent.update(opts)`
 
@@ -458,7 +452,7 @@ for (;;) {
 
 ### `agent.versions.list(opts?)`
 
-**入参**：`PageOpts & { filters?: Filter[] }`，filters 透传服务端。
+**入参**：`PageOpts`
 
 **出参**：`Promise<Page<AgentVersionItem>>`
 
@@ -477,17 +471,39 @@ for (;;) {
 ### `agent.versions.get(versionId, opts?)`
 
 **入参**：`versionId: string`、`opts?: RequestOpts`
-**出参**：`Promise<Version>`，快照含 `Manifest`。
+**出参**：`Promise<Version>`
+
+会请求一次 `DescribeAgentVersion` 确认版本存在，不存在时抛 `NotFoundError`。读取版本数据用
+`version.info()`。
 
 ### Version 实例属性
+
+Version 实例用来执行操作，只保存 `versionId`，不缓存版本数据。
 
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `versionId` | `string` | |
-| `agentId` | `string` | |
-| `versionName` | `string` | |
-| `status` | `string \| undefined` | 大写枚举，见下表 |
-| `snapshot` | `VersionInfo` | |
+
+### `version.info(opts?)`
+
+读取版本的最新数据，每次调用都请求 `DescribeAgentVersion`。
+
+**入参**：`opts?: RequestOpts`
+**出参**：`Promise<VersionInfo>`
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `VersionId` | `string?` | |
+| `AgentId` | `string?` | |
+| `VersionName` | `string?` | 形如 `default` / `test-3` / `prod-2` |
+| `VersionType` | `string?` | `DEFAULT` / `TEST` / `PROD`（大写枚举） |
+| `Status` | `string?` | 大写枚举，见下表 |
+| `Description` | `string?` | |
+| `Model` | `string?` | |
+| `Manifest` | `string?` | JSON 字符串，见「读取 manifest」 |
+| `SessionCount` | `number?` | 该版本累计承接的会话总数（只增不减） |
+| `CreatedTime` | `string?` | |
+| `ModifiedTime` | `string?` | |
 
 **版本状态取值**（大写字符串枚举，CAPI 规范 1.2.2）
 
@@ -520,10 +536,12 @@ for (;;) {
 去掉即可**，不需要自己改 manifest。用户手写的直连 MCP、A2A 出站条目
 `a2a-agents` 不在覆盖范围内，回传 manifest 时原样保留。
 
-**出参**：`Promise<VersionInfo>`
+**出参**：`Promise<VersionInfo>`，服务端出参（窄响应）；读取完整数据用 `version.info()`。
 
 全部字段缺省时抛 `ValidationError`（服务端 `InvalidParameter.NoUpdatableField`）——
 `connectorIds` 计入可更新字段，只改连接器是合法诉求。
+
+`PROD` 版本内容已冻结，修改时服务端拒绝并抛 `ConflictError`。
 
 ### 读取 manifest
 
@@ -531,7 +549,7 @@ for (;;) {
 
 ```ts
 const v = await agent.versions.get('ver-xxx');
-const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
+const manifest = JSON.parse((await v.info()).Manifest ?? '{}');
 ```
 
 ---
@@ -545,14 +563,14 @@ const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
 **入参**：`sessionId: string`、`opts?: RequestOpts`
 **出参**：`Promise<Session>`
 
-返回的会话可直接用于对话 —— 出参含 `EndpointSet`（接入点数组）。
+会请求一次 `DescribeAgentSession` 确认会话存在并取得所属 `AgentId`，不存在时抛
+`NotFoundError`。返回的会话可直接用于对话；读取会话数据用 `session.info()`。
 
 #### `client.sessions.list(opts?)`
 
-**入参**：`PageOpts & SortOpts<SessionSortBy> & { filters?: Filter[] }`
+**入参**：`PageOpts`
 
-支持的 filter `name`：`SessionId` / `Status` / `AgentId` / `UserId` / `StartTime` + `EndTime`（RFC3339 时间窗口，两项必须成对传入）。
-`sortBy` 取值为大写枚举 `CREATED_AT` / `UPDATED_AT` / `LAST_ACTIVE_AT`。
+返回全租户的会话，按更新时间倒序排列。只要某个 Agent 的会话用 `agent.sessions.list()`。
 
 **出参**：`Promise<Page<SessionItem>>`
 
@@ -584,8 +602,6 @@ const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
 
 **出参**：`Promise<Session>`
 
-服务端出参只含 `SessionId` / `EndpointSet`；快照里的 `AgentId` / `VersionId` 已补齐可直接读。
-
 > ⚠️ **非幂等，且沙箱不会自动回收** —— 每次调用都拉起一个真实沙箱。网络超时后重试前，建议先用 `list()` 确认是否已创建成功。
 >
 > 服务端**没有**销毁 / 归档会话的接口，也**没有**空闲超时回收机制。`session.disconnect()`
@@ -594,22 +610,22 @@ const manifest = JSON.parse(v.snapshot.Manifest ?? '{}');
 
 #### `agent.sessions.list(opts?)`
 
-**入参**：`PageOpts & SortOpts<SessionSortBy> & { filters?: Filter[] }`，
-自动收窄到本 Agent。
+**入参**：`PageOpts`，SDK 注入 `AgentId` filter 收窄到本 Agent。
 **出参**：`Promise<Page<SessionItem>>`
 
 ### 6.3 Session 实例属性
 
+Session 实例保存会话标识与 ACP 连接，不缓存会话数据。
+
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `sessionId` | `string` | |
-| `agentId` | `string` | |
-| `snapshot` | `SessionInfo` | 不发请求 |
+| `agentId` | `string` | 所属 Agent |
 | `connectionState` | `string` | ACP 状态，未建连时 `'CLOSED'` |
 
 ### `session.info(opts?)`
 
-拉取最新元数据并合并进快照（合并而非覆盖，避免窄响应清空已知值）。
+读取会话的最新数据，每次调用都请求 `DescribeAgentSession`。
 
 **入参**：`opts?: RequestOpts`
 **出参**：`Promise<SessionInfo>`
@@ -771,7 +787,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `versionId` | `string` | ✅ 目标版本 |
 | `opts` | `RequestOpts` | |
 
-**出参**：`Promise<SessionInfo>`
+**出参**：`Promise<SessionInfo>`，服务端出参（窄响应，不一定回显 `VersionId`）；确认迁移结果用
+`session.info()`。
 
 服务端约束：
 
@@ -794,9 +811,9 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 
 数据面走 ACP 协议，调用顺序是 `connect()` → `prompt()`。
 
-一条约束：**接入点地址不得自行拼接** —— 用 `session.snapshot.EndpointSet` 里服务端下发的
-`Url`（多地域与私有化部署由服务端决定）。快照里 `EndpointSet` 为空时 `connect()` 抛
-`ValidationError`。
+一条约束：**接入点地址不得自行拼接** —— 用服务端下发的 `EndpointSet` 里的 `Url`
+（多地域与私有化部署由服务端决定）。SDK 每次建连都请求 `DescribeAgentSession` 获取当前接入点，
+`EndpointSet` 为空时 `connect()` 抛 `ValidationError`。
 
 ### `session.connect(opts?)`
 
@@ -815,7 +832,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 
 **出参**：`Promise<void>`
 
-快照无可用接入点（`EndpointSet` 为空）时抛 `ValidationError`；连接失败抛 `AcpNetworkError`。
+建连前请求 `DescribeAgentSession` 获取当前接入点；会话没有可用接入点（`EndpointSet` 为空）时抛
+`ValidationError`；连接失败抛 `AcpNetworkError`。
 
 ### `session.prompt(input, opts?)`
 
@@ -1064,13 +1082,9 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 
 把自己的 Agent 开放为 A2A 服务。
 
-### `agent.a2a.get()`
+### 读取配置：`(await agent.info()).A2AConfig`
 
-**同步方法，不发请求** —— 从 Agent 快照读取。
-
-**入参**：无
-
-**出参**：
+A2A 配置收在 `AgentInfo` 的 `A2AConfig` 嵌套结构里：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -1079,23 +1093,23 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `A2AEndpoint` | `string?` | 对外 card 发现地址，已注册时非空 |
 | `A2AStatus` | `string?` | `DRAFT` / `REGISTERED` / `DISABLED` / `NONE` / `UNKNOWN`（大写枚举） |
 
-`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你在配置里的声明，后者是注册中心里 card 的真实状态。注册由 `a2a.update()` / `a2a.enable()` 的开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED` 并分配 `A2AEndpoint`。
+`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你在配置里的声明，后者是注册中心里 card 的真实状态。注册由 `a2a.update()` 的 `enabled` 开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED` 并分配 `A2AEndpoint`。
 
 状态流转：
 
 | 时机 | `A2AEnabled` | `A2AStatus` |
 |------|------|------|
 | 从未开启 | `false` | `NONE` |
-| `enable()` 后 | `true` | `REGISTERED` |
-| `disable()` 后 | `false` | `DISABLED` |
+| `update({ enabled: true })` 后 | `true` | `REGISTERED` |
+| `update({ enabled: false })` 后 | `false` | `DISABLED` |
 
 `NONE`（从未注册）与 `DISABLED`（注册过又关掉）语义不同；`UNKNOWN` 表示注册中心查询失败。
 `A2APublicRef` / `A2AEndpoint` 一旦分配即长期保留，停用后仍回显 —— **判断能否对外调用要看 `A2AStatus`，不能看 `A2AEndpoint` 是否非空**。
 
-> 四个 `A2A*` 字段收在 **`AgentInfo.A2AConfig`** 嵌套结构里，
-> 直读 `info.A2AEnabled` 会得到 `undefined`；用 `agent.a2a.get()` 读取。
+> `a2a.update()` 的返回值回显完整四个字段；其它写接口（`agent.update()` /
+> `updateRouting()`）的返回值里 `A2AConfig` 可能不全，读取 A2A 配置用 `agent.info()`。
 
-> 技能清单不在此返回。读 skills 需 `agent.versions.get(id)` 后解析 `Manifest` 里的 `a2a.skills`。
+> 技能清单不在此返回。读 skills 需 `version.info()` 后解析 `Manifest` 里的 `a2a.skills`。
 
 ### `agent.a2a.update(opts)`
 
@@ -1103,7 +1117,7 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 
 | 字段 | 类型 | 语义 |
 |------|------|------|
-| `enabled` | `boolean` | **省略 = 不修改** |
+| `enabled` | `boolean` | **省略 = 不修改**；`false` 关闭 A2A 但保留已宣告的技能 |
 | `skills` | `A2ASkill[]` | **省略 = 不修改；`[]` = 清空** |
 
 `A2ASkill`：
@@ -1119,15 +1133,6 @@ Listener 收到 `SessionNotification` 原样（`{ sessionId, update, _meta? }`�
 | `outputModes` | `string[]` | |
 
 **出参**：`Promise<AgentInfo>`
-
-### `agent.a2a.enable(opts?)` / `agent.a2a.disable(opts?)`
-
-语法糖。
-
-| 方法 | 入参 | 出参 |
-|------|------|------|
-| `enable` | `{ skills?: A2ASkill[] } & RequestOpts` | `Promise<AgentInfo>` |
-| `disable` | `RequestOpts` | `Promise<AgentInfo>`（保留已宣告的技能） |
 
 ---
 
@@ -1317,18 +1322,7 @@ const agent = await client.agents.create({
 
 `DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
 
-**入参** `ListConnectorsOpts`：`offset` / `limit` / `filters` + `RequestOpts`
-
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `Name` | 子串 | 任意字符串 |
-| `Status` | 精确 | `ACTIVE` / `DISABLED` |
-| `Source` | 精确 | `ENTERPRISE_AGENT` / `ASSISTANT` |
-
-⚠️ 与技能 / 专家不同，连接器域对**未知 filter 名静默忽略**（拼错会拿到未过滤
-的全量），而技能 / 专家是直接报错。
+**入参** `PageOpts`：`offset` / `limit` + `RequestOpts`
 
 **出参** `Page<ConnectorItem>`。`ConnectorItem` 的三个标识不要混用：
 
@@ -1349,7 +1343,7 @@ const agent = await client.agents.create({
 
 ### 10.2 `client.connectors.listActive(opts?)`
 
-等价于自己追加 `filters: [{ name: 'Status', values: ['ACTIVE'] }]`。
+只取状态为 `ACTIVE` 的连接器（SDK 注入 `Status` filter），入参同 `list()`。
 `DISABLED` 的连接器绑上去不生效，绝大多数场景要的是这个。
 
 ### 10.3 改连接器绑定
@@ -1371,7 +1365,7 @@ await v.update({ model: 'm-2' });
 
 ```ts
 const v = await agent.versions.get(versionId);
-const manifest = JSON.parse(String(v.snapshot.Manifest));
+const manifest = JSON.parse(String((await v.info()).Manifest));
 manifest.system_prompt = '改点东西';
 await v.update({ manifest, connectorIds: ['conn-1'] });
 ```
@@ -1396,20 +1390,9 @@ await v.update({ manifest, connectorIds: ['conn-1'] });
 
 三条通路数据源不同，**一次查不全**，要各查一次再合并。
 
-**入参** `ListSkillsOpts`：`offset` / `limit` / `filters` / `accountId` / `agentId`
+**入参** `ListSkillsOpts`：`offset` / `limit` / `accountId` / `agentId`
 
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `SkillId` | 精确，多值 OR | 技能 ID，**最多 100 个** |
-| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `SkillId` |
-| `PublishStatus` | 精确 | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
-| `Status` | 精确 | `ENABLED` / `DISABLED` / `ALL` |
-
-三点要注意：**未知 filter 名直接报错**（不像连接器静默忽略）；带 `SkillId` 时
-切换为按 ID 批量模式，**分页参数被忽略**；默认口径是**不过滤** —— 草稿与已停用
-的技能都会返回，`AUTHORIZED` 例外（服务端强制只返回已发布且启用的）。
+草稿与已停用的技能都会返回，`AUTHORIZED` 例外（服务端强制只返回已发布且启用的）。
 
 **出参** `SkillPage` = `Page<SkillItem>` + `counts?`
 
@@ -1432,19 +1415,7 @@ await v.update({ manifest, connectorIds: ['conn-1'] });
 **`source` 必填，且只有 `BUILTIN` / `CUSTOM`** —— 服务端校验白名单**不含
 `AUTHORIZED`**（与技能不同），传了会被拒。
 
-**入参** `ListExpertsOpts`：`offset` / `limit` / `filters`（没有 `accountId` / `agentId`）
-
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `ExpertId` | 精确，多值 OR | 专家 ID，**最多 100 个** |
-| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `ExpertId` |
-| `PublishStatus` | 精确，**大小写敏感** | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
-
-与技能的三处差异：专家**不支持 `Status`** filter（传了报 `unsupported filter name`）；
-`PublishStatus` **大小写敏感**（技能侧做了大写归一，专家侧没做）；未知 filter
-名同样直接报错。
+**入参** `PageOpts`：`offset` / `limit`（没有 `accountId` / `agentId`）
 
 **出参** `ExpertPage` = `Page<ExpertItem>` + `counts?`。服务端列表项与详情
 **共用同一结构**，故字段比 `SkillItem` 多：
@@ -1510,7 +1481,7 @@ client 侧自己拼这两个字段会与服务端写入重复。
 | manifest 字段 | 正确入口 | 服务端行为 |
 |---|---|---|
 | `mcp_servers` | `agents.create({ connectorIds })`<br>`version.update({ connectorIds })` | 每个连接器对应一条条目 |
-| `a2a.skills` | `agent.a2a.enable({ skills })`<br>`agent.a2a.update({ skills })` | 处理 `ModifyAgentA2AConfig` 时回写 |
+| `a2a.skills` | `agent.a2a.update({ skills })` | 处理 `ModifyAgentA2AConfig` 时回写 |
 
 ### skills / experts —— 引用式
 
@@ -1677,7 +1648,7 @@ const client = new ManagedAgentClient({
 
 文件带环境头（SDK 版本、运行时、地域、端点、超时），每行带时间戳与级别；
 `AKID` / `Bearer` / `secret_key` 类凭据写盘前被遮蔽，内网地址不遮（定位根因要用）。
-进程退出时自动刷干缓冲；也可手动 `client.closeLogFile()`。跨运行追加，
+进程退出时自动刷干缓冲；也可调用 `client.close()` 主动关闭。跨运行追加，
 头部（pid 与开始时间）即会话分界。
 
 控制面与数据面（ACP）共用这一组配置：
@@ -1820,9 +1791,6 @@ SDK 自动上报以下事件：
 | `ToolCallStatus` | `'PENDING'` / `'IN_PROGRESS'` / `'SUCCEEDED'` / `'FAILED'` |
 | `CapiErrorType` | `'invalid_request'` / `'authentication_error'` / `'permission_denied'` / `'not_found'` / `'conflict'` / `'rate_limit'` / `'server_error'` / `'service_unavailable'` |
 | `AcpConnectionState` | `'INITIAL'` / `'CONNECTING'` / `'OPEN'` / `'CLOSING'` / `'CLOSED'` |
-| `SortDirection` | `'ASC'` / `'DESC'` |
-| `AgentSortBy` | `'created_at'` / `'updated_at'`（仅支持这两个取值） |
-| `SessionSortBy` | `'CREATED_AT'` / `'UPDATED_AT'` / `'LAST_ACTIVE_AT'`（大写枚举） |
 | `SkillSource`（入参） | `'BUILTIN'` / `'CUSTOM'` / `'AUTHORIZED'` |
 | `ExpertSource`（入参） | `'BUILTIN'` / `'CUSTOM'`（**无 `AUTHORIZED`**） |
 | `PublishStatus` | `'DRAFT'` / `'PUBLISHED'` |
@@ -1845,17 +1813,17 @@ SDK 自动上报以下事件：
 
 ### 入参类型
 
-`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`BindExternalAgentOpts`、`UnbindExternalAgentOpts`、`ListExternalAgentsOpts`、`MessageListOpts`、`PromptOpts`、`SortOpts`、`A2ASkill`、`BuiltinModel`
+`CreateAgentOpts`、`UpdateAgentOpts`、`CreateSessionOpts`、`UpdateA2AOpts`、`CreateVersionOpts`、`CreateVersionFromSourceOpts`、`UpdateVersionOpts`、`BindExternalAgentOpts`、`UnbindExternalAgentOpts`、`ListExternalAgentsOpts`、`MessageListOpts`、`PromptOpts`、`A2ASkill`、`BuiltinModel`
 
 向用户提问（见 [§ 向用户提问](#向用户提问)）：`QuestionRequest`、`QuestionItem`、`QuestionOption`、`QuestionAnswer`
 
-目录资源查询：`ListConnectorsOpts`、`ListSkillsOpts`、`ListExpertsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
+目录资源查询：`ListSkillsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
 
 ManifestBuilder 相关：`ManifestSkillRef`、`ManifestExpertRef`、`ManifestRefType`、`SkillRefInput`、`ExpertRefInput`
 
 ### 配置类型
 
-`ClientOpts`、`RequestOpts`、`PageOpts`、`ConnectOpts`、`Credentials`、`Filter`、`Page<T>`、`Logger`、`LogLevel`、`ChatCredentialProvider`、`NotificationListener`
+`ClientOpts`、`RequestOpts`、`PageOpts`、`ConnectOpts`、`Credentials`、`Page<T>`、`Logger`、`LogLevel`、`ChatCredentialProvider`、`NotificationListener`
 
 > `ConnectOpts` / `PromptOpts` 不继承 `RequestOpts`（数据面入参独立，见 §2）。
 > `ChatCredentialProvider` 是接口 —— 自定义鉴权时实现它（默认实现 `OneIdCredentialProvider`）。

@@ -100,8 +100,10 @@ async function createAgent() {
         description: 'SDK 入门示例创建，可安全删除',
     });
 
+    // agent 是实例，只带 agentId；读取数据用 info()，每次都请求接口拿最新值
+    const info = await agent.info();
     console.log(`  AgentId=${agent.agentId}`);
-    console.log(`  名称=${agent.agentName}`);
+    console.log(`  名称=${info.AgentName}`);
     return agent;
 }
 
@@ -130,21 +132,23 @@ async function inspectVersions(agent) {
         manifest: new ManifestBuilder().systemPrompt('你是一个只用一个词回答的助手。').build(),
         description: '示例：更严格的提示词',
     });
-    console.log(`  新建 ${tested.versionName}（${tested.versionId}）`);
+    console.log(`  新建 ${tested.versionId}`);
 
     // 从已有版本派生：没传的字段沿用源版本
     const derived = await agent.versions.createFromSource({
         sourceVersionId: tested.versionId,
         description: '示例：从上一个版本派生',
     });
-    console.log(`  派生 ${derived.versionName}`);
+    console.log(`  派生 ${derived.versionId}`);
 
-    // 单个版本详情
-    const detail = await agent.versions.get(tested.versionId);
-    console.log(`  回读 ${detail.versionName} 状态=${detail.status}`);
+    // 单个版本详情：get() 拿实例，info() 读数据
+    const detail = await (await agent.versions.get(tested.versionId)).info();
+    console.log(`  回读 ${detail.VersionName} 状态=${detail.Status}`);
+    console.log(`  提示词=${JSON.stringify(JSON.parse(detail.Manifest ?? '{}').system_prompt)}`);
 
-    // routing 是本地快照，不发请求
-    console.log(`  当前分流 ${JSON.stringify(agent.routing)}`);
+    // 当前分流配置在 Agent 详情里
+    const { RoutingSet } = await agent.info();
+    console.log(`  当前分流 ${JSON.stringify(RoutingSet)}`);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -239,25 +243,18 @@ async function showMaintenance(agent) {
     await agent.update({ description: '已被示例脚本更新' });
     console.log('  描述已更新');
 
-    // A2A 入站配置：get() 读本地快照，不发请求
-    const a2a = agent.a2a.get();
-    console.log(`  A2A 入站=${a2a?.A2AEnabled ?? false}`);
+    // info() 比 agents.list() 的列表项多出 RoutingSet / A2AConfig / ActiveSessionCount
+    const info = await agent.info();
+    console.log(`  A2A 入站=${info.A2AConfig?.A2AEnabled ?? false}`);
+    console.log(`  活跃会话数=${info.ActiveSessionCount ?? '未统计'}`);
 
     // 外部 Agent（A2A 出站）绑定列表
     const external = await agent.externalAgents.list({ limit: 5 });
     console.log(`  已绑定外部 Agent ${external.totalCount} 个`);
 
-    // 跨 Agent 查会话。filters 是数组（多个之间 AND，同一个内 values 之间 OR）；
-    // ⚠️ name 拼错时服务端**静默返回空列表**而非报错，查不到数据先核对名称
-    const sessions = await client.sessions.list({
-        limit: 5,
-        filters: [{ name: 'AgentId', values: [agent.agentId] }],
-    });
+    // 本 Agent 的会话（SDK 自动按 AgentId 收窄）；全租户的会话用 client.sessions.list()
+    const sessions = await agent.sessions.list({ limit: 5 });
     console.log(`  名下会话 ${sessions.totalCount} 个`);
-
-    // agents.get() 比 list() 多返回 RoutingSet / A2AConfig / ActiveSessionCount
-    const detail = await client.agents.get(agent.agentId);
-    console.log(`  活跃会话数=${detail.snapshot.ActiveSessionCount ?? 0}`);
 }
 
 // ════════════════════════════════════════════════════════════

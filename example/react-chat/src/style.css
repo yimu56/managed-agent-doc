@@ -63,6 +63,12 @@ button:disabled {
     margin-left: auto;
 }
 
+/* 接入方式下拉不吃上面 Agent 下拉的宽度和右推 */
+.topbar select.backend {
+    min-width: 0;
+    margin-left: 0;
+}
+
 .status {
     color: #8c959f;
 }

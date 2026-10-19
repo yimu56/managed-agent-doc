@@ -22,25 +22,25 @@
 """
 
 import asyncio
+import json
+import os
 import sys
 import time
 from typing import Any
 
 from managed_agent_sdk import (
     Agent,
+    ClientOpts,
     CreateAgentOpts,
     CreateVersionFromSourceOpts,
     CreateVersionOpts,
-    Filter,
-    ListConnectorsOpts,
-    ListExpertsOpts,
     ListSkillsOpts,
     ManagedAgentClient,
     ManifestBuilder,
     MessageListOpts,
+    OpenApiOpts,
     PageOpts,
     PromptOpts,
-    SessionListOpts,
     UpdateAgentOpts,
 )
 
@@ -76,11 +76,11 @@ async def explore_catalog(client: ManagedAgentClient) -> None:
     skills = await client.skills.list("BUILTIN", ListSkillsOpts(limit=5))
     print(f"  内置技能 {skills.total_count} 个")
 
-    experts = await client.experts.list("BUILTIN", ListExpertsOpts(limit=5))
+    experts = await client.experts.list("BUILTIN", PageOpts(limit=5))
     print(f"  内置专家 {experts.total_count} 个")
 
     # 连接器（MCP）：list_active 只返回状态可用的，list 返回全部
-    connectors = await client.connectors.list_active(ListConnectorsOpts(limit=5))
+    connectors = await client.connectors.list_active(PageOpts(limit=5))
     print(f"  可用连接器 {connectors.total_count} 个")
 
     # 已有 Agent。分页用 offset/limit，limit 上限 100（MAX_PAGE_LIMIT）
@@ -122,8 +122,10 @@ async def create_agent(client: ManagedAgentClient) -> Agent:
         )
     )
 
+    # agent 是实例，只带 agent_id；读取数据用 info()，每次都请求接口拿最新值
+    info = await agent.info()
     print(f"  AgentId={agent.agent_id}")
-    print(f"  名称={agent.agent_name}")
+    print(f"  名称={info.get('AgentName')}")
     return agent
 
 
@@ -152,7 +154,7 @@ async def inspect_versions(agent: Agent) -> None:
             description="示例：更严格的提示词",
         )
     )
-    print(f"  新建 {tested.version_name}（{tested.version_id}）")
+    print(f"  新建 {tested.version_id}")
 
     # 从已有版本派生：没传的字段沿用源版本
     derived = await agent.versions.create_from_source(
@@ -161,15 +163,16 @@ async def inspect_versions(agent: Agent) -> None:
             description="示例：从上一个版本派生",
         )
     )
-    print(f"  派生 {derived.version_name}")
+    print(f"  派生 {derived.version_id}")
 
-    # 单个版本详情。Python 侧还能用 manifest_dict() 拿到解析后的 manifest
-    detail = await agent.versions.get(tested.version_id)
-    print(f"  回读 {detail.version_name} 状态={detail.status}")
-    print(f"  提示词={detail.manifest_dict().get('system_prompt')!r}")
+    # 单个版本详情：get() 拿实例，info() 读数据；Manifest 是 JSON 字符串
+    detail = await (await agent.versions.get(tested.version_id)).info()
+    print(f"  回读 {detail.get('VersionName')} 状态={detail.get('Status')}")
+    manifest = json.loads(detail.get("Manifest") or "{}")
+    print(f"  提示词={manifest.get('system_prompt')!r}")
 
-    # routing 是本地快照，不发请求
-    print(f"  当前分流 {agent.routing}")
+    # 当前分流配置在 Agent 详情里
+    print(f"  当前分流 {(await agent.info()).get('RoutingSet')}")
 
 
 # ════════════════════════════════════════════════════════════
@@ -263,31 +266,26 @@ async def run_conversation(agent: Agent) -> None:
 # ════════════════════════════════════════════════════════════
 
 
-async def show_maintenance(client: ManagedAgentClient, agent: Agent) -> None:
+async def show_maintenance(agent: Agent) -> None:
     print("\n【5/6】运维接口")
 
     # 改元信息，不影响版本与 manifest
     await agent.update(UpdateAgentOpts(description="已被示例脚本更新"))
     print("  描述已更新")
 
-    # A2A 入站配置：get() 读本地快照，不发请求
-    a2a = agent.a2a.get()
-    print(f"  A2A 入站={a2a.get('A2AEnabled', False) if a2a else False}")
+    # info() 比 agents.list() 的列表项多出 RoutingSet / A2AConfig / ActiveSessionCount
+    info = await agent.info()
+    a2a = info.get("A2AConfig") or {}
+    print(f"  A2A 入站={a2a.get('A2AEnabled', False)}")
+    print(f"  活跃会话数={info.get('ActiveSessionCount', '未统计')}")
 
     # 外部 Agent（A2A 出站）绑定列表
     external = await agent.external_agents.list(PageOpts(limit=5))
     print(f"  已绑定外部 Agent {external.total_count} 个")
 
-    # 跨 Agent 查会话。filters 是 Filter 列表（多个之间 AND，同一个内 values 之间 OR）；
-    # ⚠️ name 拼错时服务端**静默返回空列表**而非报错，查不到数据先核对名称
-    sessions = await client.sessions.list(
-        SessionListOpts(limit=5, filters=[Filter(name="AgentId", values=[agent.agent_id])])
-    )
+    # 本 Agent 的会话（SDK 自动按 AgentId 收窄）；全租户的会话用 client.sessions.list()
+    sessions = await agent.sessions.list(PageOpts(limit=5))
     print(f"  名下会话 {sessions.total_count} 个")
-
-    # agents.get() 比 list() 多返回 RoutingSet / A2AConfig / ActiveSessionCount
-    detail = await client.agents.get(agent.agent_id)
-    print(f"  活跃会话数={detail.snapshot.get('ActiveSessionCount', 0)}")
 
 
 # ════════════════════════════════════════════════════════════
@@ -296,11 +294,11 @@ async def show_maintenance(client: ManagedAgentClient, agent: Agent) -> None:
 
 
 async def main() -> None:
-    # 凭证默认从 TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY 读。
-    # 想看 SDK 内部日志（换票、建连、重连）就加上：
-    #     ClientOpts(logger=logging.getLogger("demo"), log_level="debug")
-    async with ManagedAgentClient() as client:
-        print(f"地域 {client.region}\n")
+    # 设置了应用凭证（WORKBUDDY_API_KEY）时使用 OpenAPI；
+    # 服务地址固定，企业 ID 与 API key 从环境变量读取。
+    openapi = OpenApiOpts() if os.environ.get("WORKBUDDY_API_KEY") else None
+    async with ManagedAgentClient(ClientOpts(openapi=openapi)) as client:
+        print("WorkBuddy OpenAPI\n" if openapi else f"地域 {client.region}\n")
 
         await explore_catalog(client)
         agent = await create_agent(client)
@@ -308,7 +306,7 @@ async def main() -> None:
         try:
             await inspect_versions(agent)
             await run_conversation(agent)
-            await show_maintenance(client, agent)
+            await show_maintenance(agent)
         finally:
             # 放在 finally：上面任何一步抛错都不会留下计费资源
             print("\n【6/6】清理")

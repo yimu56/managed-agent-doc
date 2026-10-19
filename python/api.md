@@ -3,7 +3,7 @@
 包名：`managed-agent-sdk`　模块：`managed_agent_sdk`
 运行环境：**Python 3.10+**
 
-控制面走腾讯云 API，数据面走 ACP 协议。
+控制面支持腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI（OAuth2），数据面使用 ACP 协议。
 **API 与 Node 版 `@tencent-ai/managed-agent-sdk` 一一对应**（命名按 Python 惯例转 snake_case）。
 
 ---
@@ -84,9 +84,9 @@ asyncio.run(main())
 入参用 Python 惯例的 snake_case；**出参原样透传云 API 字段名**，是 PascalCase 的 dict。
 
 ```python
-agent = await client.agents.get("agent-xxx")
-agent.snapshot["AgentId"]   # ✅
-agent.snapshot["agent_id"]  # ❌ 不存在
+info = await agent.info()
+info["AgentId"]   # ✅
+info["agent_id"]  # ❌ 不存在
 ```
 
 这样抓包所见即所得，能直接对照云 API 文档排查。出参用 `TypedDict`，IDE 有补全但运行时就是普通 dict。
@@ -131,57 +131,6 @@ await client.agents.list(PageOpts(offset=40, limit=20))  # 正常
 省略 `limit` 时按默认的 20 校验边界。按 `MAX_PAGE_LIMIT` 等固定步长翻页
 天然满足该约束。
 
-### 排序
-
-`client.agents.list()` 与 `client.sessions.list()` /
-`agent.sessions.list()` 支持排序，分别用 `AgentListOpts` / `SessionListOpts`
-（都是 `PageOpts` 子类）：
-
-```python
-from managed_agent_sdk import AgentListOpts, SessionListOpts
-
-await client.agents.list(AgentListOpts(sort_by="updated_at", sort_direction="ASC"))
-await client.sessions.list(SessionListOpts(sort_by="LAST_ACTIVE_AT"))
-```
-
-> ⚠️ 两者的 `sort_by` 枚举**不同源**，大小写不能混用：
->
-> | 接口 | 取值 | 来源 |
-> |------|------|------|
-> | `DescribeAgentList` | `created_at` / `updated_at` | 仅支持这两个取值（小写下划线） |
-> | `DescribeAgentSessionList` | `CREATED_AT` / `UPDATED_AT` / `LAST_ACTIVE_AT` | CAPI 大写枚举 |
->
-> 写错形态服务端**静默回落默认排序**，不报错。
-
-`sort_direction` 取 `"ASC"` / `"DESC"`，不传时服务端默认 `DESC`。
-
-### 过滤
-
-```python
-from managed_agent_sdk import Filter, PageOpts
-
-await client.agents.list(PageOpts(filters=[Filter(name="AgentName", values=["x"])]))
-```
-
-多个 Filter 之间是 AND，同一 Filter 内多个 `values` 是 OR。
-
-`exact_match` 控制匹配方式：缺省（`None`）走大小写不敏感的子串匹配，
-`True` 走大小写敏感的完全匹配。
-
-```python
-await client.agents.list(
-    PageOpts(filters=[Filter(name="Model", values=["m1"], exact_match=True)])
-)
-```
-
-> 只有服务端在内存里用 `capiutil.MatchFilter` 过滤的 Action 会读 `exact_match`；
-> 走 SQL 的过滤（如 `DescribeAgentList` 的 `AgentName`）匹配方式由服务端固定，
-> 传了也不生效。
-
-> ⚠️ filter 名写错时的行为**分域而不同**：内存过滤的接口（如内置模型）返回空列表；
-> SQL 下推的接口（`DescribeAgentList` / `DescribeAgentSessionList`）会**忽略**该 filter
-> 并返回全量；`DescribeExternalAgentList` 则直接抛错。查不到数据或结果异常偏多时先核对 filter 名。
-
 ### 逐请求选项
 
 所有方法的 opts 都继承 `RequestOpts`：
@@ -191,13 +140,13 @@ await client.agents.list(
 | `timeout` | `int \| None` | 覆盖本次超时（毫秒） |
 | `headers` | `dict[str, str] \| None` | 追加请求头（如 `traceparent`），不覆盖签名头 |
 
-### 不做自动重试
+### 重试与重连
 
-请求失败**直接抛异常**。因为 `create` 类接口非幂等且无 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并**产生真实费用**。
+控制面失败直接抛出异常，不做自动重试。
 
-异常上的 `retryable` 仅作信息提示。
+`create` 类接口非幂等且无 `ClientToken`，重试 `sessions.create()` 会重复拉起沙箱并产生真实费用。异常上的 `retryable` 仅作信息提示。
 
-例外是 **ACP 断线自动重连**（断点续传，**不重放 prompt**）—— 那是连接层恢复，与请求重试无关。
+ACP 支持断线自动重连（断点续传，不重放 prompt）。
 
 ---
 
@@ -215,14 +164,13 @@ await client.agents.list(
 | 日志方法 | `logger.warn` | `logger.warning` | 兼容标准库 `logging.Logger` |
 | 依赖的官方 SDK | `tencentcloud-sdk-nodejs-common` | `tencentcloud-sdk-python-common` | 两端都用官方 SDK 承担签名与信封拆解 |
 | 阻塞模型 | 原生异步 | 官方 SDK 同步，内部用 `asyncio.to_thread` 桥接 | 不阻塞事件循环 |
-| `manifest` 读取 | `JSON.parse(...)` | `version.manifest_dict()` | 提供便利方法，免去手写 `json.loads` |
 
 ⚠️ **控制面与数据面的取值方式相反**，这是最容易踩的一处：
 
 ```python
 # 控制面：TypedDict + PascalCase → 下标取值
-info = await agent.a2a.get()
-info["A2AEnabled"]
+info = await agent.a2a.update(UpdateA2AOpts(enabled=True))
+info["A2AConfig"]["A2AEnabled"]
 
 # 数据面：pydantic 模型 + snake_case → 属性取值
 res = await session.prompt("hi")
@@ -236,7 +184,7 @@ res.get("stopReason")    # ❌ AttributeError
 **控制面**（走 `DescribeMessageEventList`），所以仍是 `TypedDict` —— 取 token 用量写
 `event.get("Message", {}).get("TokenUsage")`（**不是每个事件都有**，见 §7.3）。
 
-签名、`{"Response": {...}}` 信封拆解、`Response.Error` → 异常均由官方 SDK 承担，两端一致。
+腾讯云 API 的签名、`{"Response": {...}}` 响应处理、`Response.Error` → 异常由官方 SDK 承担。OpenAPI 每个请求带 `X-Api-Key` 头；SDK 将 REST 出参转换为 PascalCase，并按业务错误码或 HTTP 状态码抛出对应异常。
 
 ---
 
@@ -248,19 +196,50 @@ res.get("stopReason")    # ❌ AttributeError
 
 | 字段 | 类型 | 默认 | 说明 |
 |------|------|------|------|
-| `credentials` | `Credentials \| None` | 读环境变量 | 省略则读 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
-| `region` | `str` | `"ap-beijing"` | 地域 |
-| `endpoint` | `str` | `"workbuddyenterprise.ap-beijing.tencentcloudapi.com"` | 接入点域名（不含协议） |
+| `credentials` | `Credentials \| None` | 读环境变量 | 腾讯云 API 凭证；省略则读 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
+| `openapi` | `OpenApiOpts \| None` | — | 传入时选择 WorkBuddy OpenAPI，见下方配置 |
+| `region` | `str` | `"ap-beijing"` | 腾讯云 API 地域 |
+| `endpoint` | `str` | `"workbuddyenterprise.ap-beijing.tencentcloudapi.com"` | 腾讯云 API 接入点域名（不含协议） |
 | `api_version` | `str` | `"2026-07-09"` | 云 API 版本号 |
-| `timeout` | `int` | `30000` | 单请求超时（毫秒） |
-| `language` | `"zh-CN" \| "en-US"` | `"zh-CN"` | 服务端错误信息语言 |
-| `proxy` | `str \| None` | — | HTTP 代理（**控制面**） |
-| `transport` | `httpx.AsyncBaseTransport \| None` | — | 替换**数据面**的 HTTP 传输层（链路追踪 / 代理 / 测试替身）；对应 Node 侧的 `ClientOpts.fetch` |
+| `timeout` | `int` | `30000` | 单请求超时（毫秒）；OpenAPI 的会话补查与详情请求共用此超时 |
+| `language` | `"zh-CN" \| "en-US"` | `"zh-CN"` | 腾讯云 API 错误信息语言 |
+| `proxy` | `str \| None` | — | 腾讯云 API 的 HTTP 代理；与 `openapi` 同时传入抛出 `ValidationError` |
+| `transport` | `httpx.AsyncBaseTransport \| None` | — | 配置 OpenAPI 与 ACP 的 HTTP 传输层；对应 Node 侧的 `ClientOpts.fetch` |
 | `logger` | `LoggerOpts \| None` | 控制台开启（`warn`） | 日志配置，见[§ 日志](#日志)。`LoggerOpts(enable=False)` 关闭控制台；文件日志需单独配置。 |
 | `telemetry` | `TelemetryOpts \| None` | 上报开启（正式环境） | 云端任务事件上报，见[§ 上报](#上报)。`TelemetryOpts(enabled=False)` 关闭 |
 
 `Credentials(secret_id=..., secret_key=...)`。缺少凭证时构造即抛 `AuthError`；
 `logger.level` 传上表以外的值抛 `ValidationError`（错误信息会列出合法取值）。
+
+### `OpenApiOpts`
+
+通过 `ClientOpts(openapi=OpenApiOpts())` 选择 OpenAPI。服务地址固定在 SDK 内，不支持配置。各字段优先使用显式配置，省略时读取环境变量：
+
+- `enterprise_id: str | None`：企业 ID；环境变量为 `WORKBUDDY_ENTERPRISE_ID`。
+- `api_key: str | None`：开放平台应用的 API key（`ck_` 前缀）；环境变量为 `WORKBUDDY_API_KEY`。
+
+缺企业 ID 时构造抛出 `ValidationError`；缺 API key 时抛出 `AuthError`。传入 `openapi` 后，`ClientOpts.credentials`、`region`、`endpoint`、`api_version`、`language` 不参与控制面请求。
+
+```python
+import asyncio
+
+from managed_agent_sdk import ClientOpts, ManagedAgentClient, OpenApiOpts
+
+
+async def main() -> None:
+    async with ManagedAgentClient(ClientOpts(openapi=OpenApiOpts())) as client:
+        page = await client.models.list()
+        print(page.items)
+
+
+asyncio.run(main())
+```
+
+每个控制面请求带 `X-Api-Key` 头调用 `/v2/enterprises/{enterpriseId}/managedagent`；
+逐请求 `headers` 不覆盖 SDK 管理的 `X-Api-Key`。
+
+所有领域方法保持相同用法，REST 响应的 camelCase 字段递归转换为 PascalCase（包括 `a2a` → `A2A`）。新建 Agent 默认不下发到 WorkBuddy 客户端。
+`client.sessions.get(session_id)` 按会话 ID 查询列表取得 `AgentId`，随后请求详情；`session.info()` 使用实例的 `agent_id` 直接请求详情。
 
 ### 属性与方法
 
@@ -299,7 +278,7 @@ agent = await client.agents.create(CreateAgentOpts(
 
 ### `client.models.list(opts=None)`
 
-**入参** `PageOpts`（`offset` / `limit` / `filters`）；**出参** `Page[BuiltinModel]`。
+**入参** `PageOpts`（`offset` / `limit`）；**出参** `Page[BuiltinModel]`。
 
 `BuiltinModel`：
 
@@ -346,7 +325,10 @@ agent = await client.agents.create(CreateAgentOpts(
 ### `client.agents.get(agent_id, opts=None)`
 
 **入参**：`agent_id: str`、`opts: RequestOpts | None`
-**出参**：`Agent`，快照含完整 `AgentInfo`（`RoutingSet` / `A2A*` 齐全）。
+**出参**：`Agent`
+
+会请求一次 `DescribeAgent` 确认 Agent 存在，不存在时抛 `NotFoundError`。读取 Agent 数据用
+`agent.info()`。
 
 ### `client.agents.list(opts=None)`
 
@@ -354,11 +336,11 @@ agent = await client.agents.create(CreateAgentOpts(
 **出参**：`Page[AgentListItem]`
 
 `AgentListItem` 对齐服务端列表出参 `AgentItem`（不含 `RoutingSet` / `A2AConfig` /
-`ActiveSessionCount`，需要这些字段用 `get()`）：`AgentId` / `AgentName` /
+`ActiveSessionCount`，需要这些字段用 `agent.info()`）：`AgentId` / `AgentName` /
 `Description` / `AvatarUrl` / `CreatedTime` / `ModifiedTime` / `A2AEnabled` /
 `A2AEndpoint` / `A2AStatus` / `PublicApiEnabled` / `PublicApiUrl` / `CreatorUin` /
 `SessionCount` / `Model` / `LatestVersionId` / `LatestVersionName`。其中最新版本
-摘要三项让列表场景无需对每个 Agent 再调 `get()`。
+摘要三项让列表场景无需对每个 Agent 再调 `agent.info()`。
 
 手动翻页时用导出的 `MAX_PAGE_LIMIT`（100）作为步长 —— 这个值对所有列表方法都适用：
 
@@ -381,23 +363,33 @@ while True:
 
 ### Agent 属性
 
+Agent 实例用来执行操作，只保存 `agent_id`，不缓存 Agent 数据。
+
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `agent_id` | `str` | |
-| `agent_name` | `str` | |
-| `snapshot` | `AgentInfo` | 完整快照，不发请求 |
-| `routing` | `list[RoutingItem]` | 未配置时为 `[]` |
 | `versions` | `AgentVersions` | §6 |
 | `sessions` | `AgentSessions` | §7.2 |
 | `a2a` | `AgentA2A` | §9 |
 | `external_agents` | `AgentExternalAgents` | §10.1 |
 
-`snapshot` 在 `update` / `update_routing` / `a2a.update` 成功后自动刷新。
+### `agent.info(opts=None)`
+
+读取 Agent 的最新数据，每次调用都请求 `DescribeAgent`。
+
+**出参**：`AgentInfo` —— `AgentId` / `AgentName` / `Description` / `AvatarUrl` / `IsDebug` /
+`RoutingSet`（未配置时为 `[]`）/ `ActiveSessionCount`（缺省表示服务端未统计，**不等于 0**）/
+`AccountId` / `CreatedTime` / `ModifiedTime` / `A2AConfig`（§9）
+
+```python
+info = await agent.info()
+print(info.get("AgentName"), info.get("RoutingSet"))
+```
 
 ### `agent.update(opts)`
 
 **入参** `UpdateAgentOpts`：`agent_name` / `description` / `avatar_url`（均可选，只传要改的）
-**出参**：`AgentInfo`
+**出参**：`AgentInfo`，服务端出参（窄响应）；读取完整数据用 `agent.info()`。
 
 三个字段全为 `None` 时 SDK **本地**抛 `ValidationError`（服务端
 `InvalidParameter.NoUpdatableField`），不发请求。
@@ -488,7 +480,7 @@ await agent.update_routing([
 
 ### `agent.versions.list(opts=None)`
 
-**入参**：`PageOpts`，filters 透传服务端
+**入参**：`PageOpts`
 **出参**：`Page[AgentVersionItem]`
 
 `AgentVersionItem`（服务端集合字段名为 **`AgentVersionSet`**，非 `VersionSet`）：
@@ -496,18 +488,26 @@ await agent.update_routing([
 
 ### `agent.versions.get(version_id, opts=None)`
 
-**出参**：`Version`，快照含 `Manifest`。
+**出参**：`Version`
 
-### Version 属性与方法
+会请求一次 `DescribeAgentVersion` 确认版本存在，不存在时抛 `NotFoundError`。读取版本数据用
+`version.info()`。
 
-| 成员 | 类型 | 说明 |
+### Version 属性
+
+Version 实例用来执行操作，只保存 `version_id`，不缓存版本数据。
+
+| 属性 | 类型 | 说明 |
 |------|------|------|
 | `version_id` | `str` | |
-| `agent_id` | `str` | |
-| `version_name` | `str` | 形如 `default` / `test-3` |
-| `status` | `str \| None` | 大写枚举，见下表 |
-| `snapshot` | `VersionInfo` | |
-| `manifest_dict()` | `dict` | 解析 `Manifest` JSON 字符串 |
+
+### `version.info(opts=None)`
+
+读取版本的最新数据，每次调用都请求 `DescribeAgentVersion`。
+
+**出参**：`VersionInfo` —— `VersionId` / `AgentId` / `VersionName`（形如 `default` / `test-3` /
+`prod-2`）/ `VersionType`（`DEFAULT` / `TEST` / `PROD`）/ `Status`（见下表）/ `Description` /
+`Model` / `Manifest`（JSON 字符串）/ `SessionCount` / `CreatedTime` / `ModifiedTime`
 
 **版本状态取值**
 
@@ -540,16 +540,20 @@ await agent.update_routing([
 去掉即可**，不需要自己改 manifest。用户手写的直连 MCP、A2A 出站条目
 `a2a-agents` 不在覆盖范围内，回传 manifest 时原样保留。
 
-**出参**：`VersionInfo`
+**出参**：`VersionInfo`，服务端出参（窄响应）；读取完整数据用 `version.info()`。
 
 全部字段为 `None` 时抛 `ValidationError`（服务端 `InvalidParameter.NoUpdatableField`）——
 `connector_ids` 计入可更新字段，只改连接器是合法诉求。
 
+`PROD` 版本内容已冻结，修改时服务端拒绝并抛 `ConflictError`。
+
 ### 读取 manifest
 
 ```python
+import json
+
 v = await agent.versions.get("ver-xxx")
-manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
+manifest = json.loads((await v.info()).get("Manifest") or "{}")
 ```
 
 `Manifest` 协议层是 JSON 字符串 —— 这样 manifest 结构演进无需重新登记云 API。
@@ -562,11 +566,14 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 
 #### `client.sessions.get(session_id, opts=None)`
 
-**出参**：`Session`，**可直接用于数据面**（出参含 `EndpointSet` 接入点数组）。
+**出参**：`Session`，**可直接用于数据面**。
+
+会请求一次 `DescribeAgentSession` 确认会话存在并取得所属 `AgentId`，不存在时抛
+`NotFoundError`。读取会话数据用 `session.info()`。
 
 #### `client.sessions.list(opts=None)`
 
-**入参**：`PageOpts`。服务端支持的 filter `name`：`SessionId` / `Status` / `AgentId` / `UserId` / `StartTime` + `EndTime`（RFC3339 时间窗口，两项必须成对传入）
+**入参**：`PageOpts`。返回全租户的会话，只要某个 Agent 的会话用 `agent.sessions.list()`
 **出参**：`Page[SessionItem]`
 
 `SessionItem`：`SessionId` / `SessionName` / `AgentId` / `AgentName` / `VersionId` / `VersionName` / `Status` / `Creator` / `Source` / `CreatedTime` / `ModifiedTime`
@@ -580,8 +587,6 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 **入参** `CreateSessionOpts`：`version_id`（可选，不传则按 routing 分流）
 **出参**：`Session`
 
-服务端出参为窄响应（`SessionId` / `EndpointSet`），SDK 会用已知的 `AgentId` / `version_id` 补齐快照。
-
 > ⚠️ **非幂等，且沙箱不会自动回收** —— 每次调用都拉起一个真实沙箱。网络超时后重试前，先用 `list()` 确认是否已创建成功。
 >
 > 服务端**没有**销毁 / 归档会话的接口，也**没有**空闲超时回收机制。`session.disconnect()`
@@ -594,16 +599,17 @@ manifest = v.manifest_dict()   # 等价于 json.loads(v.snapshot["Manifest"])
 
 ### 7.3 Session 属性
 
+Session 实例保存会话标识与 ACP 连接，不缓存会话数据。
+
 | 属性 | 类型 | 说明 |
 |------|------|------|
 | `session_id` | `str` | |
-| `agent_id` | `str` | |
-| `snapshot` | `SessionInfo` | 不发请求 |
+| `agent_id` | `str` | 所属 Agent |
 | `connection_state` | `str` | ACP 状态，未建连时 `"CLOSED"` |
 
 ### `session.info(opts=None)`
 
-拉取最新元数据并**合并**进快照（合并而非覆盖，避免窄响应清空 `EndpointSet`）。
+读取会话的最新数据，每次调用都请求 `DescribeAgentSession`。
 
 **出参**：`SessionInfo` —— `SessionId` / `SessionName` / `Status` / `AgentId` / `AgentName` / `VersionId` / `VersionName` / `Creator` / `Source` / `EndpointSet` / `CreatedTime` / `ModifiedTime`
 
@@ -717,7 +723,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 
 把会话迁移到指定版本，**原沙箱热更新配置** —— `session_id`、沙箱、已建立的 ACP 连接都不变，用户无感。典型场景是「改完 Agent 配置，让运行中的测试会话立即生效」，不必重建会话丢上下文。
 
-**出参**：`SessionInfo`
+**出参**：`SessionInfo`，服务端出参（窄响应，不一定回显 `VersionId`）；确认迁移结果用
+`session.info()`。
 
 服务端约束：
 
@@ -740,9 +747,9 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 
 数据面走 ACP 协议，调用顺序是 `connect()` → `prompt()`。
 
-一条约束：**接入点地址不得自行拼接** —— 用 `session.snapshot["EndpointSet"]` 里服务端下发的
-`Url`（多地域与私有化部署由服务端决定）。快照里 `EndpointSet` 为空时 `connect()` 抛
-`ValidationError`。
+一条约束：**接入点地址不得自行拼接** —— 用服务端下发的 `EndpointSet` 里的 `Url`
+（多地域与私有化部署由服务端决定）。SDK 每次建连都请求 `DescribeAgentSession` 获取当前接入点，
+`EndpointSet` 为空时 `connect()` 抛 `ValidationError`。
 
 ### `session.connect(opts=None)`
 
@@ -762,7 +769,8 @@ Seq=472  TOOL       AskUserQuestion/FAILED    ← 轮次没收尾
 | `reconnect_max_attempts` | `inf` | 最大重连次数 |
 | `heartbeat_timeout_ms` | `45000` | 心跳超时 |
 
-快照无可用接入点（`EndpointSet` 为空）时抛 `ValidationError`（不要手工拼 URL）。
+建连前请求 `DescribeAgentSession` 获取当前接入点；会话没有可用接入点（`EndpointSet` 为空）时抛
+`ValidationError`（不要手工拼 URL）。
 
 ### `session.prompt(input, opts=None)`
 
@@ -1029,11 +1037,9 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 ## 9. A2A Inbound
 
-### `agent.a2a.get()`
+### 读取配置：`(await agent.info())["A2AConfig"]`
 
-**同步方法，不发请求** —— 从 Agent 快照读取。
-
-**出参** `A2AConfig`：
+A2A 配置收在 `AgentInfo` 的 `A2AConfig` 嵌套结构里（类型 `A2AConfig`）：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -1042,23 +1048,25 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 | `A2AEndpoint` | `str` | 对外 card 发现地址 |
 | `A2AStatus` | `str` | `DRAFT` / `REGISTERED` / `DISABLED` / `NONE` / `UNKNOWN`（大写枚举） |
 
-`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是注册中心里 card 的真实状态。注册由 `a2a.update()` / `a2a.enable()` 的开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED` 并分配 `A2AEndpoint`。
+`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是注册中心里 card 的真实状态。注册由 `a2a.update()` 的 `enabled` 开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED` 并分配 `A2AEndpoint`。
 
 状态流转：
 
 | 时机 | `A2AEnabled` | `A2AStatus` |
 |------|------|------|
 | 从未开启 | `False` | `"NONE"` |
-| `enable()` 后 | `True` | `"REGISTERED"` |
-| `disable()` 后 | `False` | `"DISABLED"` |
+| `update(UpdateA2AOpts(enabled=True))` 后 | `True` | `"REGISTERED"` |
+| `update(UpdateA2AOpts(enabled=False))` 后 | `False` | `"DISABLED"` |
 
 `NONE`（从未注册）与 `DISABLED`（注册过又关掉）语义不同；`UNKNOWN` 表示注册中心查询失败。
 `A2APublicRef` / `A2AEndpoint` 一旦分配即长期保留，停用后仍回显 —— **判断能否对外调用要看 `A2AStatus`，不能看 `A2AEndpoint` 是否非空**。
 
 > 四个 `A2A*` 字段收在 **`AgentInfo["A2AConfig"]`** 嵌套结构里，
-> 直读 `info["A2AEnabled"]` 会 `KeyError`；用 `agent.a2a.get()` 读取。
+> 直读 `info["A2AEnabled"]` 会 `KeyError`。`a2a.update()` 的返回值回显完整四个字段；
+> 其它写接口（`agent.update()` / `update_routing()`）的返回值里 `A2AConfig` 可能不全，
+> 读取 A2A 配置用 `agent.info()`。
 
-> 技能清单不在此返回。读 skills 需 `agent.versions.get(id).manifest_dict()["a2a"]["skills"]`。
+> 技能清单不在此返回。读 skills 需 `version.info()` 后解析 `Manifest` 里的 `a2a.skills`。
 
 ### `agent.a2a.update(opts)`
 
@@ -1066,16 +1074,12 @@ Listener 收到 `SessionNotification` 原样，不聚合、不改造。
 
 | 字段 | 类型 | 语义 |
 |------|------|------|
-| `enabled` | `bool \| None` | **`None` = 不修改** |
+| `enabled` | `bool \| None` | **`None` = 不修改**；`False` 关闭 A2A 但保留已宣告的技能 |
 | `skills` | `list[A2ASkill] \| None` | **`None` = 不修改；`[]` = 清空** |
 
 `A2ASkill(id, name, description=None, tags=None, examples=None, input_modes=None, output_modes=None)`
 
 **出参**：`AgentInfo`
-
-### `agent.a2a.enable(skills=None, opts=None)` / `agent.a2a.disable(opts=None)`
-
-语法糖。`disable` 保留已宣告的技能声明。
 
 ---
 
@@ -1263,18 +1267,7 @@ agent = await client.agents.create(
 
 `DescribeConnectorList`。归属由云 API 网关注入的 `Uin` 决定，**没有企业 ID 入参**。
 
-**入参** `ListConnectorsOpts`（继承 `PageOpts`）：`offset` / `limit` / `filters`
-
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `Name` | 子串 | 任意字符串 |
-| `Status` | 精确 | `ACTIVE` / `DISABLED` |
-| `Source` | 精确 | `ENTERPRISE_AGENT` / `ASSISTANT` |
-
-⚠️ 与技能 / 专家不同，连接器域对**未知 filter 名静默忽略**（拼错会拿到未过滤
-的全量），而技能 / 专家是直接报错。
+**入参** `PageOpts`：`offset` / `limit`
 
 **出参** `Page[ConnectorItem]`。`ConnectorItem` 的三个标识不要混用：
 
@@ -1295,7 +1288,7 @@ agent = await client.agents.create(
 
 ### 11.2 `client.connectors.list_active(opts=None)`
 
-等价于自己追加 `Filter(name="Status", values=["ACTIVE"])`。
+只取状态为 `ACTIVE` 的连接器（SDK 注入 `Status` filter），入参同 `list()`。
 `DISABLED` 的连接器绑上去不生效，绝大多数场景要的是这个。
 
 ### 11.3 改连接器绑定
@@ -1317,7 +1310,7 @@ await v.update(UpdateVersionOpts(model="m-2"))
 
 ```python
 v = await agent.versions.get(version_id)
-mft = v.manifest_dict()
+mft = json.loads((await v.info()).get("Manifest") or "{}")
 mft["system_prompt"] = "改点东西"
 await v.update(UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"]))
 ```
@@ -1342,20 +1335,9 @@ await v.update(UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"]))
 
 三条通路数据源不同，**一次查不全**，要各查一次再合并。
 
-**入参** `ListSkillsOpts`：`offset` / `limit` / `filters` / `account_id` / `agent_id`
+**入参** `ListSkillsOpts`：`offset` / `limit` / `account_id` / `agent_id`
 
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `SkillId` | 精确，多值 OR | 技能 ID，**最多 100 个** |
-| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `SkillId` |
-| `PublishStatus` | 精确 | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
-| `Status` | 精确 | `ENABLED` / `DISABLED` / `ALL` |
-
-三点要注意：**未知 filter 名直接报错**（不像连接器静默忽略）；带 `SkillId` 时
-切换为按 ID 批量模式，**分页参数被忽略**；默认口径是**不过滤** —— 草稿与已停用
-的技能都会返回，`AUTHORIZED` 例外（服务端强制只返回已发布且启用的）。
+草稿与已停用的技能都会返回，`AUTHORIZED` 例外（服务端强制只返回已发布且启用的）。
 
 **出参** `SkillPage`（继承 `Page[SkillItem]`，多一个 `counts`）：
 
@@ -1378,19 +1360,7 @@ await v.update(UpdateVersionOpts(manifest=mft, connector_ids=["conn-1"]))
 **`source` 必填，且只有 `BUILTIN` / `CUSTOM`** —— 服务端校验白名单**不含
 `AUTHORIZED`**（与技能不同），传了会被拒。
 
-**入参** `ListExpertsOpts`：`offset` / `limit` / `filters`（没有 `account_id` / `agent_id`）
-
-可用 filter 名：
-
-| name | 匹配 | 取值 |
-|---|---|---|
-| `ExpertId` | 精确，多值 OR | 专家 ID，**最多 100 个** |
-| `Keyword` | 子串，只取首个值 | 搜 `DisplayName` / `Name` / `ExpertId` |
-| `PublishStatus` | 精确，**大小写敏感** | `DRAFT` / `PUBLISHED` / `ALL`，仅 `CUSTOM` 有效 |
-
-与技能的三处差异：专家**不支持 `Status`** filter（传了报 `unsupported filter name`）；
-`PublishStatus` **大小写敏感**（技能侧做了大写归一，专家侧没做）；未知 filter
-名同样直接报错。
+**入参** `PageOpts`：`offset` / `limit`（没有 `account_id` / `agent_id`）
 
 **出参** `ExpertPage`（继承 `Page[ExpertItem]`，多一个 `counts`）。服务端列表项
 与详情**共用同一结构**，故字段比 `SkillItem` 多：
@@ -1449,7 +1419,7 @@ client 侧自己拼这两个字段会与服务端写入重复。
 | manifest 字段 | 正确入口 | 服务端行为 |
 |---|---|---|
 | `mcp_servers` | `CreateAgentOpts(connector_ids=...)`<br>`UpdateVersionOpts(connector_ids=...)` | 每个连接器对应一条条目 |
-| `a2a.skills` | `agent.a2a.enable(skills=...)`<br>`agent.a2a.update(...)` | 处理 `ModifyAgentA2AConfig` 时回写 |
+| `a2a.skills` | `agent.a2a.update(UpdateA2AOpts(skills=...))` | 处理 `ModifyAgentA2AConfig` 时回写 |
 
 **校验**：`to_dict()` / `build()` 要求至少有 `system_prompt` 或一个 skill。
 
@@ -1708,6 +1678,20 @@ SDK 自动上报以下事件：
 - `ActiveSessionCount` 缺省表示**服务端未统计，不等于 0**
 - `RoutingSet` 空路由时是 `[]` 而非缺省 —— 「未配置路由」与「字段缺失」语义不同
 
+### 数据面类型（ACP）
+
+`session.prompt()` 相关的类型从包根导出，无需 `import acp.schema`：
+
+| 类型 | 说明 |
+|------|------|
+| `ContentBlock` | `TextContent` / `ImageContent` / `AudioContent` / `ResourceLink` / `EmbeddedResource` 的联合，即上游 `acp.schema` 的 `*ContentBlock`（别名对齐 Node 版导出名）。`prompt()` 传字符串时 SDK 自动包成 `[{"type": "text", "text": ...}]`，多数场景无需直接使用 |
+| `PromptResponse` | `stop_reason`（`"end_turn"` / `"max_tokens"` / `"max_turn_requests"` / `"refusal"` / `"cancelled"`）`refusal` `trace_id` `usage` |
+| `UsageInfo` | 本轮 token 消耗：`total_tokens` `input_tokens` `output_tokens` `thought_tokens` `cached_read_tokens` `cached_write_tokens` `model` `request_id`（全部可选，服务端按需下发） |
+| `RefusalReason` | `stop_reason == "refusal"` 时的结构化原因：`category` `details` `request_id` `status_code` `source`（服务端不给时整个 `refusal` 为 `None`） |
+| `SessionNotification` | `{ session_id, update, _meta? }`，订阅回调收到的通知（数据面 camelCase） |
+| `AcpConnectionState` | `"INITIAL"` / `"CONNECTING"` / `"OPEN"` / `"CLOSING"` / `"CLOSED"` |
+| `NotificationListener` | 订阅者签名 `Callable[[SessionNotification], None]`，`session.subscribe()` 用 |
+
 ### 枚举
 
 | 类型 | 取值 |
@@ -1719,9 +1703,6 @@ SDK 自动上报以下事件：
 | `MessageEventType` | `"USER"` / `"ASSISTANT"` / `"TOOL"` |
 | `ToolCallStatus` | `"PENDING"` / `"IN_PROGRESS"` / `"SUCCEEDED"` / `"FAILED"` |
 | `CapiErrorType` | 8 值，见 §12 |
-| `AgentSortBy` | `"created_at"` / `"updated_at"`（**小写**，仅支持这两个取值） |
-| `SessionSortBy` | `"CREATED_AT"` / `"UPDATED_AT"` / `"LAST_ACTIVE_AT"`（**大写**，CAPI 枚举） |
-| `SortDirection` | `"ASC"` / `"DESC"` |
 | `SkillSource`（入参） | `"BUILTIN"` / `"CUSTOM"` / `"AUTHORIZED"` |
 | `ExpertSource`（入参） | `"BUILTIN"` / `"CUSTOM"`（**无 `AUTHORIZED`**） |
 | `PublishStatus` | `"DRAFT"` / `"PUBLISHED"` |
@@ -1745,12 +1726,12 @@ SDK 自动上报以下事件：
 
 向用户提问（见 [§ 向用户提问](#向用户提问)）：`QuestionRequest`、`QuestionItem`、`QuestionOption`、`QuestionAnswer`
 
-目录资源查询：`ListConnectorsOpts`、`ListSkillsOpts`、`ListExpertsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
+目录资源查询：`ListSkillsOpts`、`SkillPage`、`ExpertPage`、`StripGatewayMcpResult`、`GatewayMcpEntry`
 
 ### 配置类型
 
-`ClientOpts`、`RequestOpts`、`PageOpts`、`AgentListOpts`、`SessionListOpts`、
-`Page`、`Credentials`、`Filter`、`Logger`、`LogLevel`、`Language`、
+`ClientOpts`、`RequestOpts`、`PageOpts`、
+`Page`、`Credentials`、`OpenApiOpts`、`Logger`、`LogLevel`、`Language`、
 `ChatCredentialProvider`
 
 > `ChatCredentialProvider` 是 Protocol —— 自定义鉴权时按它实现（默认实现

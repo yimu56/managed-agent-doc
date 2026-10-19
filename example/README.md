@@ -77,7 +77,7 @@ await client.agents.get('<AgentId>').then((a) => a.delete());
 这些需要额外前置条件或会影响线上，示例里跳过了：
 
 - 流量灰度（`updateRouting`）、版本热迁移（`session.migrate`）
-- A2A 出入站（`a2a.enable`、`externalAgents.bind`）
+- A2A 出入站（`a2a.update`、`externalAgents.bind`）
 - 会话取消（`session.cancel`）、运行时换模型（`session.setModel`）
 - 多模态图片输入、技能/专家/连接器的配置闭环
 
@@ -91,7 +91,6 @@ await client.agents.get('<AgentId>').then((a) => a.delete());
 | `AuthError` + 提示绑定企业身份 | 子账号没绑企业，或密钥不对 |
 | `stopReason=refusal` + 429 | 企业未激活 / 额度用尽 |
 | `stopReason=refusal` + 模型相关 | 该模型未开通，换第 ① 步列出的 `ModelId` |
-| 列表接口返回空但确实有数据 | `filters` 的 `name` 拼错了 —— 服务端**静默返回空列表**而非报错 |
 
 想看 SDK 内部日志（换票、建连、重连、401 作废）：
 

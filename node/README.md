@@ -83,8 +83,9 @@ await session.disconnect();
 出参**原样透传**服务端字段，不做 camelCase 转换、不做枚举翻译、不做零值过滤：
 
 ```ts
-agent.snapshot.AgentId      // ✅ 与云 API 文档一致
-agent.snapshot.agentId      // ❌ 不存在
+const info = await agent.info();
+info.AgentId                // ✅ 与云 API 文档一致
+info.agentId                // ❌ 不存在
 ```
 
 这样你能拿云 API 文档和抓包直接对照排查。**入参**则是 camelCase 便利层（`agentName` / `versionId`），入参形态由 SDK 定义，不涉及与文档对照。
@@ -163,16 +164,20 @@ const client = new ManagedAgentClient({
 ```ts
 // 租户级
 await client.agents.create({ agentName, model?, manifest?, description?, avatarUrl?, connectorIds? });
-await client.agents.get(agentId);
-await client.agents.list({ offset?, limit?, filters?, sortBy?, sortDirection? });
+await client.agents.get(agentId);                 // 返回 Agent 实例
+await client.agents.list({ offset?, limit? });
 
 // 实例级
+await agent.info();                               // 读取最新数据（AgentInfo）
 await agent.update({ agentName?, description?, avatarUrl? });
 await agent.updateRouting([{ VersionId: 'ver-1', Weight: 1 }]);
 await agent.delete();
 
-agent.agentId / agent.agentName / agent.snapshot / agent.routing
+agent.agentId
 ```
+
+`get()` 返回实例，用来执行操作；`info()` 每次请求接口，返回最新数据。实例不缓存数据，
+写操作（`update` / `updateRouting` / `a2a.update`）返回服务端出参。
 
 `updateRouting` 有本地校验：`VersionId` 不重复、`0 < Weight <= 1`、权重之和为 1（容差 `1e-9`）。
 **`routing` 必须非空** —— 服务端禁止用空数组全量下线（返回 `InvalidParameter.RoutingRequired`），
@@ -186,10 +191,13 @@ agent.agentId / agent.agentName / agent.snapshot / agent.routing
 ```ts
 await agent.versions.create({ manifest, model?, description? });
 await agent.versions.createFromSource({ sourceVersionId, model?, manifest?, description? });
-await agent.versions.list({ offset?, limit?, filters? });
-await agent.versions.get(versionId);
+await agent.versions.list({ offset?, limit? });
+await agent.versions.get(versionId);              // 返回 Version 实例
 
+await version.info();                             // 读取最新数据（VersionInfo）
 await version.update({ model?, manifest?, description?, connectorIds? });
+
+version.versionId
 ```
 
 `versions.create()` 的 `manifest` **服务端必填**，空值抛 `ValidationError`。
@@ -203,11 +211,11 @@ await version.update({ model?, manifest?, description?, connectorIds? });
 // 创建与获取
 const session = await agent.sessions.create({ versionId? });
 const session = await client.sessions.get(sessionId);
-await agent.sessions.list({ sortBy?, sortDirection? });   // 自动按 AgentId 收窄
-await client.sessions.list({ sortBy?, sortDirection? });  // 全租户
+await agent.sessions.list({ offset?, limit? });   // 自动按 AgentId 收窄
+await client.sessions.list({ offset?, limit? });  // 全租户
 
 // 控制面
-await session.info();
+await session.info();              // 读取最新数据（SessionInfo）
 await session.messages({ limit: 100, eventTypes: ['USER', 'ASSISTANT'] });
 await session.migrate(versionId);  // 原沙箱热更新配置，sessionId 不变
 
@@ -219,6 +227,7 @@ await session.cancel();
 await session.setModel(modelId);   // @experimental
 await session.disconnect();
 
+session.sessionId / session.agentId
 session.connectionState   // 'CLOSED' | 'CONNECTING' | 'OPEN' | ...
 ```
 
@@ -259,8 +268,8 @@ const res = await session.prompt([
 调用方不需要感知，但排障时有用：
 
 ```
-CreateAgentSession（云 API，TC3 签名）
-    → { SessionId, EndpointSet }
+DescribeAgentSession（云 API，TC3 签名，每次建连都请求）
+    → { SessionId, EndpointSet, ... }
 
 DescribeUserAccessToken（云 API）
     → OneID access_token（用户级，跨 session 复用；SDK 内部缓存 + 临期刷新 + 并发合并）
@@ -295,7 +304,7 @@ const manifest = new ManifestBuilder()
 - **MCP** —— 走 `agents.create({ connectorIds })` 或 `version.update({ connectorIds })`，
   服务端把每个连接器物化成一条 `mcp_servers` 网关条目。`connectorIds` 是最终要绑的
   完整集合，解绑直接从列表里去掉即可
-- **A2A Inbound 技能** —— 走 `agent.a2a.enable({ skills })`，服务端在处理该 Action 时
+- **A2A Inbound 技能** —— 走 `agent.a2a.update({ skills })`，服务端在处理该 Action 时
   回写 manifest 的 `a2a.skills`
 
 `set(key, value)` 写入 **`metadata.<key>`** 而非顶层 —— 顶层字段是封闭白名单，
@@ -308,13 +317,12 @@ Manifest 在协议层是 **JSON 字符串**。读取时需自行 `JSON.parse`。
 ### A2A Inbound（对外提供能力）
 
 ```ts
-agent.a2a.get();                                   // 读快照，不发请求
-await agent.a2a.update({ enabled: true, skills });
-await agent.a2a.enable({ skills? });
-await agent.a2a.disable();
+(await agent.info()).A2AConfig;                    // 读取当前配置
+await agent.a2a.update({ enabled: true, skills }); // 开启并宣告技能
+await agent.a2a.update({ enabled: false });        // 关闭，保留已宣告的技能
 ```
 
-`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是 registry 里 card 的真实状态。注册由开关**直接触发**，不需要发布版本 —— `enable()` 后一次调用即 `REGISTERED`，`disable()` 后转为 `DISABLED`（区别于从未开启的 `NONE`）。
+`A2AEnabled` 与 `A2AStatus` **不同源**：前者是你的声明，后者是 registry 里 card 的真实状态。注册由开关**直接触发**，不需要发布版本 —— 开启后一次调用即 `REGISTERED`，关闭后转为 `DISABLED`（区别于从未开启的 `NONE`）。
 
 `A2AEndpoint` 一旦分配就长期保留，停用后仍回显 —— **判断能否对外调用看 `A2AStatus`，别看 endpoint 是否非空**。
 
@@ -345,7 +353,7 @@ await agent.externalAgents.unbind(bindingId, { versionId });
 ### 内置模型
 
 ```ts
-const { items } = await client.models.list({ offset?, limit?, filters? });
+const { items } = await client.models.list({ offset?, limit? });
 const model = items.find(m => m.Status === 'ENABLED')?.ModelId;
 ```
 
@@ -388,7 +396,7 @@ const agent = await client.agents.create({
 **改绑定直接传最终集合**，服务端按它做全量覆盖：
 
 ```ts
-const manifest = JSON.parse(String(v.snapshot.Manifest));
+const manifest = JSON.parse(String((await v.info()).Manifest));
 manifest.system_prompt = '改点东西';
 await v.update({ manifest, connectorIds: ['conn-1'] });  // 其余连接器自动解绑
 await v.update({ connectorIds: [] });                    // 解绑全部
@@ -451,11 +459,11 @@ try {
 
 ### A2A skills 要从 Manifest 读
 
-`agent.a2a.get()` 的返回**不含 skills**，读技能清单需要绕道版本快照：
+`agent.info()` 返回的 `A2AConfig` **不含 skills**，读技能清单需要读取版本的 Manifest：
 
 ```ts
 const v = await agent.versions.get(defaultVersionId);
-const skills = JSON.parse(v.snapshot.Manifest!)?.a2a?.skills;
+const skills = JSON.parse((await v.info()).Manifest ?? '{}')?.a2a?.skills;
 ```
 
 ### 外部 A2A 凭证无法轮换

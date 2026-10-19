@@ -1,8 +1,9 @@
 /**
  * 示例的全部 SDK 调用都在这个文件里。
  *
- * SDK 依赖签名与 Node 运行时，不能在浏览器里直接用，所以由本地 Vite 开发服务器
- * 中转：页面把凭证放在请求头里发过来，这里用它创建 `ManagedAgentClient`。
+ * SDK 依赖 Node 运行时（云 API 要签名），不能在浏览器里直接用，所以由本地 Vite
+ * 开发服务器中转：页面把凭证放在请求头里发过来，这里用它创建 `ManagedAgentClient`，
+ * 支持两种接入方式（云 API 的 SecretId / SecretKey，OpenAPI 的企业 ID + API key）。
  * 服务只监听 127.0.0.1，凭证不出本机，也不写日志。
  */
 import { randomUUID } from 'node:crypto';
@@ -33,7 +34,8 @@ interface PendingAnswer {
 }
 
 interface ClientEntry {
-    secretKey: string;
+    /** 缓存命中时比对的凭证：确认请求来自同一组凭证 */
+    secret: string;
     client: ManagedAgentClient;
     /** 会话对象带着数据面连接，缓存起来复用，避免每轮重新建连 */
     sessions: Map<string, Promise<Session>>;
@@ -59,24 +61,51 @@ class HttpError extends Error {
 
 const clients = new Map<string, ClientEntry>();
 
+/**
+ * 按请求头里的凭证取客户端：OpenAPI（企业 ID + API key）或云 API（SecretId +
+ * SecretKey）。两种凭证的头名不同，先看 OpenAPI 的头是否齐全。
+ */
 function entryFor(req: IncomingMessage): ClientEntry {
-    const secretId = req.headers['x-secret-id'];
-    const secretKey = req.headers['x-secret-key'];
-    if (typeof secretId !== 'string' || typeof secretKey !== 'string' || !secretId || !secretKey) {
-        throw new HttpError(401, '请先在顶部填写 SecretId 和 SecretKey');
+    const enterpriseId = header(req, 'x-enterprise-id');
+    const apiKey = header(req, 'x-api-key');
+    const secretId = header(req, 'x-secret-id');
+    const secretKey = header(req, 'x-secret-key');
+
+    let cacheKey: string;
+    let secret: string;
+    let client: ManagedAgentClient;
+    if (enterpriseId && apiKey) {
+        cacheKey = `openapi:${enterpriseId}`;
+        secret = apiKey;
+        client = new ManagedAgentClient({ openapi: { enterpriseId, apiKey } });
+    } else if (secretId && secretKey) {
+        cacheKey = `capi:${secretId}`;
+        secret = secretKey;
+        client = new ManagedAgentClient({ credentials: { secretId, secretKey } });
+    } else {
+        throw new HttpError(
+            401,
+            '请先在顶部选择接入方式并填写凭证（云 API 的 SecretId / SecretKey，或 OpenAPI 的企业 ID 与 API key）',
+        );
     }
-    const hit = clients.get(secretId);
-    if (hit && hit.secretKey === secretKey) {
+
+    const hit = clients.get(cacheKey);
+    if (hit && hit.secret === secret) {
         return hit;
     }
     const entry: ClientEntry = {
-        secretKey,
-        client: new ManagedAgentClient({ credentials: { secretId, secretKey } }),
+        secret,
+        client,
         sessions: new Map(),
         questions: new Map(),
     };
-    clients.set(secretId, entry);
+    clients.set(cacheKey, entry);
     return entry;
+}
+
+function header(req: IncomingMessage, name: string): string | undefined {
+    const value = req.headers[name];
+    return typeof value === 'string' && value ? value : undefined;
 }
 
 function getSession(entry: ClientEntry, sessionId: string): Promise<Session> {
@@ -107,14 +136,10 @@ async function listAgents({ entry }: Ctx) {
         .map((a) => ({ id: a.AgentId, name: a.AgentName || a.AgentId }));
 }
 
-/** 左侧会话列表，最新的在前 */
+/** 左侧会话列表，服务端按更新时间倒序返回 */
 async function listSessions({ entry, params: [agentId] }: Ctx) {
-    const page = await entry.client.sessions.list({
-        limit: 100,
-        filters: [{ name: 'AgentId', values: [agentId] }],
-        sortBy: 'CREATED_AT',
-        sortDirection: 'DESC',
-    });
+    const agent = await entry.client.agents.get(agentId);
+    const page = await agent.sessions.list({ limit: 100 });
     return page.items
         .filter((s) => s.SessionId)
         .map((s) => ({ id: s.SessionId, name: s.SessionName || s.CreatedTime || s.SessionId }));
@@ -125,7 +150,8 @@ async function createSession({ entry, params: [agentId] }: Ctx) {
     const agent = await entry.client.agents.get(agentId);
     const session = await agent.sessions.create();
     entry.sessions.set(session.sessionId, Promise.resolve(session));
-    return { id: session.sessionId, name: session.snapshot.CreatedTime || '新会话' };
+    const { CreatedTime } = await session.info();
+    return { id: session.sessionId, name: CreatedTime || '新会话' };
 }
 
 /** 历史消息里的工具状态是大写枚举，流式通知里是小写，统一成页面的三种状态 */

@@ -20,9 +20,16 @@ npm install
 npm run dev
 ```
 
-打开 <http://127.0.0.1:5173>，在顶部填入腾讯云子账号的 SecretId / SecretKey，
-点「连接」，选择一个 Agent。示例只列出已有 Agent，不负责创建，可以先跑
-[`../node`](../node) 示例或在控制台建一个。
+打开 <http://127.0.0.1:5173>，在顶部选择接入方式并填凭证，点「连接」，选择一个
+Agent。示例只列出已有 Agent，不负责创建，可以先跑 [`../node`](../node) 示例或在
+控制台建一个。
+
+两种接入方式：
+
+| 接入方式 | 凭证 | 说明 |
+|---|---|---|
+| 云 API | 腾讯云子账号的 SecretId / SecretKey | 走 TC3 签名 |
+| OpenAPI | WorkBuddy 企业 ID + API key | `ck_` 前缀走 `X-Api-Key` 头，`pt_` 前缀的幻影令牌走 `Authorization: Bearer` 头，SDK 按前缀自动处理 |
 
 回复按 Markdown 渲染（含表格）。思考过程和工具调用默认折叠：工具调用折叠时
 显示状态、工具名、简述（命令、文件路径等）和耗时，展开可看输入参数与输出，
@@ -35,8 +42,8 @@ Agent 调用 `AskUserQuestion` 工具提问时，对应的工具调用下方会�
 
 ## 为什么要经过本地服务
 
-SDK 需要用 SecretKey 签名，只能在 Node 里运行，不能放进浏览器。所以页面把凭证
-放在请求头里发给本机的 Vite 开发服务器，由 `server/api.ts` 调用 SDK：
+SDK 需要在 Node 里运行（云 API 要用 SecretKey 签名），不能放进浏览器。所以页面把
+凭证放在请求头里发给本机的 Vite 开发服务器，由 `server/api.ts` 调用 SDK：
 
 - 服务只监听 `127.0.0.1`，凭证不出本机，也不会写进日志
 - 页面把凭证存在 `sessionStorage`，关掉标签页即清除
@@ -53,7 +60,7 @@ SDK 需要用 SecretKey 签名，只能在 Node 里运行，不能放进浏览�
 | 页面操作 | SDK 调用 |
 |---|---|
 | 连接 / Agent 下拉框 | `client.agents.list()` |
-| 左侧会话列表 | `client.sessions.list({ filters: [{ name: 'AgentId', ... }] })` |
+| 左侧会话列表 | `client.agents.get()` → `agent.sessions.list()` |
 | 新对话 | `client.agents.get()` → `agent.sessions.create()` |
 | 切换会话加载历史 | `client.sessions.get()` → `session.messages()`，含 `TOOL` 事件 |
 | 发送消息 | `session.prompt(text, { onChunk, signal })`，回复文本在 `onChunk` 里 |
@@ -68,6 +75,7 @@ SDK 需要用 SecretKey 签名，只能在 Node 里运行，不能放进浏览�
 | 现象 | 原因 |
 |---|---|
 | 连接时报签名验证失败 | SecretId / SecretKey 不对 |
+| 连接时报 invalid_format（401） | OpenAPI 方式的 API key 格式不对（应为 `ck_` 或 `pt_` 前缀） |
 | 回复下方出现红字 | 本轮被拒（如额度用尽、企业未激活），红字是服务端给的原因，报障时带上 `requestId` |
 | 打开别人创建或其他渠道产生的会话，发送后报 403 / 建连超时 | 当前账号对该会话没有对话权限，新建一个会话即可 |
 
