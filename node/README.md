@@ -2,7 +2,7 @@
 
 腾讯云 **WorkBuddy 企业版 Managed Agent** 的 Node.js SDK。
 
-控制面走腾讯云 API（TC3 签名），数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
+控制面支持腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI 两种后端，数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
 
 ```bash
 npm i @tencent-ai/managed-agent-sdk
@@ -14,6 +14,8 @@ npm i @tencent-ai/managed-agent-sdk
 想先看能跑的完整代码：[**入门示例**](../example/README.md)（`example/node/main.mjs`）。
 
 ## 凭证
+
+### 腾讯云 API（默认）
 
 从环境变量读取，或在构造时显式传入：
 
@@ -29,7 +31,38 @@ const client = new ManagedAgentClient({
 });
 ```
 
-数据面（ACP）的凭证由 SDK 用这套密钥自动换取并缓存，无需单独配置。
+### WorkBuddy OpenAPI
+
+设置开放平台凭证（API key 与企业 ID）：
+
+```bash
+export WORKBUDDY_ENTERPRISE_ID=你的企业ID
+export WORKBUDDY_API_KEY=你的APIKey
+```
+
+通过 `openapi` 配置选择 OpenAPI 后端；省略的字段从上述环境变量读取：
+
+```ts
+import { ManagedAgentClient } from '@tencent-ai/managed-agent-sdk';
+
+const client = new ManagedAgentClient({
+    openapi: { enterpriseId: '...', apiKey: 'ck_...' },
+});
+
+const models = await client.models.list();
+console.log(models.items);
+```
+
+服务地址固定在 SDK 内，不支持配置。API key 支持两种：`ck_` 前缀的开放平台 key
+（`X-Api-Key` 头）与 `pt_` 前缀的幻影令牌（`Authorization: Bearer` 头），
+SDK 按前缀自动选择鉴权方式，也可用 `authScheme` 显式指定；`enterpriseId` 与
+`apiKey` 缺任何一项都在构造客户端时抛错。
+
+OpenAPI 使用相同的 Agent、Version、Session 和目录方法，出参保持 PascalCase。
+传入 `openapi` 后，`credentials`、`region`、`endpoint`、`apiVersion`、`language`
+不参与控制面请求；同时传入 `proxy` 会抛出 `ValidationError`。
+
+数据面（ACP）的凭证由 SDK 用控制面凭证自动换取并缓存，无需单独配置。
 
 ---
 

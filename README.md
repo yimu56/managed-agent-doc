@@ -2,7 +2,7 @@
 
 腾讯云 WorkBuddy 企业版 Managed Agent 的 SDK，提供 Node.js 与 Python 两种语言实现。
 
-控制面走腾讯云 API（TC3 签名），数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
+控制面支持两种后端：腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI（REST，API key 鉴权），数据面走 ACP 协议，两段凭证由 SDK 内部缝合。
 
 | 语言 | 包名 | 安装 | 文档 |
 |---|---|---|---|
@@ -25,7 +25,9 @@ Node 侧控制面依赖 `tencentcloud-sdk-nodejs-common`，产物是 Node-only�
 
 ## 凭证
 
-两种语言都从环境变量读取，也可以在构造客户端时显式传入：
+控制面两种后端各自的凭证，两种语言都从环境变量读取，也可以在构造客户端时显式传入。
+
+**云 API（默认）**：
 
 ```bash
 export TENCENTCLOUD_SECRET_ID=你的SecretId
@@ -34,7 +36,17 @@ export TENCENTCLOUD_SECRET_KEY=你的SecretKey
 
 只支持长期密钥，不支持 STS 临时密钥 —— 调用方是服务端应用与 CI，且续期逻辑不由 SDK 承担。
 
-数据面（ACP）的凭证由 SDK 用这套密钥自动换取并缓存，无需单独配置。
+**WorkBuddy OpenAPI**（在构造参数里传入 `openapi` 配置即选择该后端，无需云 API 密钥）：
+
+```bash
+export WORKBUDDY_ENTERPRISE_ID=你的企业ID
+export WORKBUDDY_API_KEY=你的APIKey
+```
+
+API key 支持两种：`ck_` 前缀的开放平台 key（`X-Api-Key` 头）与 `pt_` 前缀的幻影令牌
+（`Authorization: Bearer` 头），SDK 按前缀自动选择鉴权方式。
+
+数据面（ACP）的凭证由 SDK 用控制面凭证自动换取并缓存，无需单独配置。
 
 SDK 库本身不读 `.env` 文件，只读进程环境变量。库在 import 时静默改写环境是副作用，会与宿主应用的配置加载顺序冲突，需要的话在你自己的应用入口加载。
 

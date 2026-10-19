@@ -1,6 +1,6 @@
 # managed-agent-sdk（Python）
 
-Managed Agent SDK 的 Python 实现。控制面支持腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI（OAuth2），数据面使用 ACP 协议；SDK 自动获取并缓存数据面凭证。
+Managed Agent SDK 的 Python 实现。控制面支持腾讯云 API（TC3 签名）与 WorkBuddy OpenAPI（API key 鉴权）两种后端，数据面使用 ACP 协议；SDK 自动获取并缓存数据面凭证。
 
 Node 版见 [Node.js SDK](../node/README.md)，两侧 API 语义一致。
 
@@ -51,7 +51,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-服务地址固定在 SDK 内，不支持配置。每个控制面请求带 `X-Api-Key` 头；`enterprise_id` 与
+服务地址固定在 SDK 内，不支持配置。API key 支持两种：`ck_` 前缀的开放平台 key
+（`X-Api-Key` 头）与 `pt_` 前缀的幻影令牌（`Authorization: Bearer` 头），
+SDK 按前缀自动选择鉴权方式，也可用 `auth_scheme` 显式指定；`enterprise_id` 与
 `api_key` 可显式传入，省略时读上述环境变量，缺任何一项都在构造客户端时抛错。
 
 OpenAPI 使用相同的 Agent、Version、Session 和目录方法，出参保持 PascalCase。

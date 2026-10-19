@@ -4,6 +4,69 @@
 
 遵循 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.0.4] - 2026-10-19
+
+### ✨ 新增
+
+- 新增 `agent.info()`（请求 `DescribeAgent`）与 `version.info()`（请求 `DescribeAgentVersion`），
+  返回最新数据
+- 新增 WorkBuddy OpenAPI 控制面后端，通过 `new ManagedAgentClient({ openapi: ... })` 选择。
+  Agent、Version、Session 与目录方法保持一致，出参统一为 PascalCase
+- `OpenApiOpts` 需要 `enterpriseId` 与 `apiKey`，显式传入或读
+  `WORKBUDDY_ENTERPRISE_ID` / `WORKBUDDY_API_KEY`；缺企业 ID 时构造抛出 `ValidationError`，
+  缺 API key 时抛出 `AuthError`。服务地址固定在 SDK 内，不对外暴露配置
+- OpenAPI 鉴权支持两种凭证，按 `apiKey` 前缀自动选择：`ck_` 前缀的开放平台 key 走
+  `X-Api-Key` 头；`pt_` 前缀的幻影令牌走 `Authorization: Bearer` 头。可用
+  `OpenApiOpts` 的 `authScheme` 显式指定，覆盖前缀推断
+
+### 🐛 修复
+
+- `session.connect()` 每次建连都请求 `DescribeAgentSession` 获取当前接入点，服务端更换接入点后
+  重新建连不再使用旧地址
+
+## [0.0.3] - 2026-10-09
+
+### ⚠️ 不兼容变更
+
+- 日志配置合并为一个对象 `logger: { enable, level, sink, file }`，删除
+  `ClientOpts` 上原有的 `logLevel` 字段，`logger` 的类型由 `Logger` 改为配置对象。原写法
+  `{ logger: console, logLevel: 'debug' }` 改为
+  `{ logger: { level: 'debug' } }`
+- 控制台日志**默认开启**（`warn` 级别），原先默认静默。用
+  `logger: { enable: false }` 关闭
+
+### ✨ 新增
+
+- `prompt()` 返回值新增 `refusal`，携带服务端给出的结构化拒绝原因；
+  同时导出 `RefusalReason` 类型
+- `prompt()` 返回值新增 `traceId`（本轮 W3C trace id）与 `usage`（本轮
+  token 消耗）；入参新增 `traceId`，不传时自动生成，每轮通过 `traceparent`
+  请求头传给服务端。导出 `UsageInfo` 类型与 `readUsageUpdate()`
+- 文件日志：配置 `logger.file` 后写入 `.wma-log/sdk-debug.log`，与控制台
+  分别设置级别；凭据自动脱敏，按大小轮转、按天清理
+- 接入伽利略上报：记录对话轮次的开始、结束、失败等事件，默认开启，可用
+  `telemetry: { enabled: false }` 关闭。`client.close()` 会等待上报发送完成
+
+### 🐛 修复
+
+- 收到 401 时作废 token 缓存，不再反复用同一张已失效的票重试
+- `AuthError` 的 `err.name` 改为 `'AuthError'`，与类名一致（原为
+  `'AuthenticationError'`）。按类别分支请用 `err.type`，其值未变
+
+### ✨ 优化
+
+- 补齐运行期日志：ACP 数据面（建连、重连、心跳、SSE）与 OneID 换票层
+  此前均无日志
+- `logLevel` 对数据面生效；传了 `logger` 未指定级别时按 `warn` 兜底
+- 控制面日志带上 TraceId，贯穿请求 / 响应 / 错误三条日志，并写入
+  `X-TC-TraceId` 请求头
+- 日志降噪：连接 ID 截断显示，不再逐次记录 token 缓存命中
+
+### 📖 文档
+
+- 快速开始简化为 3 步，去掉多余的 `versions.create()`
+- 新增「回复文本怎么拿」「版本要不要自己建」两节
+
 ## [0.0.2] - 2026-09-22
 
 ### ✨ 优化
