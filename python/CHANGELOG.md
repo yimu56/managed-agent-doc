@@ -4,6 +4,45 @@ managed-agent-sdk（Python）的所有重要更新都会记录在这里。
 
 遵循 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.5.0] - 2026-10-24
+
+### ⚠️ 不兼容变更
+
+- 删除 `OpenApiOpts` 的 `auth_scheme` 字段。鉴权方式只按 `api_key` 前缀判断：`pt_` 前缀走
+  `Authorization: Bearer` 头，其余走 `X-Api-Key` 头
+- 删除 `ClientOpts` 的 `language` 字段与 `Language` 类型，腾讯云 API 错误信息固定为中文
+- 删除 `ClientOpts` 的 `proxy` 字段。腾讯云 API 请求需要代理时设置环境变量 `HTTPS_PROXY`
+- 包根不再导出 `OneIdCredentialProvider` 与 `ChatCredentialProvider`，数据面凭证由 SDK
+  内部管理
+- `capi` 与 `openapi` 同时传入时构造抛出 `ValidationError`
+- `client.region` 类型改为 `str | None`，OpenAPI 后端为 `None`
+- 腾讯云 API 后端的配置收进 `ClientOpts.capi`（`CapiOpts`）：原顶层的 `credentials`、
+  `region`、`endpoint`、`api_version` 四个字段移入其中；省略 `capi` 等价于传
+  `CapiOpts()`，只用环境变量与默认值
+
+### ✨ 新增
+
+- `version.update()` 新增 `console_connectors` 入参（`list[ConsoleConnectorRef]`），
+  按 `Name` 选中管理台登记的连接器，服务端物化进 manifest 的 `mcp_servers`。三态语义与
+  `connector_ids` 一致，与 `connector_ids` 分立、各自独立判定。该字段仅在
+  OpenAPI 后端可用，云 API 后端上使用时本地抛出 `ValidationError`
+- `OpenApiOpts` 新增 `endpoint` 字段，可传入覆盖 OpenAPI 服务地址（含协议、不含
+  路径的 http(s) 根地址）；省略时沿用 SDK 内置默认值，非法值在构造时抛出
+  `ValidationError`
+- `PromptOpts` 新增 `mcp_key` 字段：连接器的动态 API Key，随本轮请求放进
+  `session/prompt` 的 `params._meta["X-MCP-Key"]` 发给服务端，只对本轮生效
+- `ExpertItem` 新增 `ExpertType` 字段与 `ExpertType` 类型（`AGENT` / `TEAM`）。
+  专家团（`TEAM`）暂不能绑定到 Agent，配置 `experts()` 前按该字段过滤
+- 包根导出 `CapiOpts`、`ConsoleConnectorRef`、`AgentWriteResult`、`VersionWriteResult`、
+  `SessionMigrateResult` 类型
+
+### 🐛 修复
+
+- 服务端未下发 usage 时，`session.prompt()` 返回值的 `usage` 为 `None`，与文档和 Node
+  版一致
+- 创建 Agent / 版本 / 会话、绑定外部 Agent 时，服务端返回的资源 ID 为空会就地抛出
+  `ServerError`（带 `request_id`），不再用空 ID 构造对象、到下一次请求才报出无关错误
+
 ## [0.0.4] - 2026-10-19
 
 ### ✨ 新增
