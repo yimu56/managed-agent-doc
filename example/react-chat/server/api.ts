@@ -81,7 +81,7 @@ function entryFor(req: IncomingMessage): ClientEntry {
     } else if (secretId && secretKey) {
         cacheKey = `capi:${secretId}`;
         secret = secretKey;
-        client = new ManagedAgentClient({ credentials: { secretId, secretKey } });
+        client = new ManagedAgentClient({ capi: { credentials: { secretId, secretKey } } });
     } else {
         throw new HttpError(
             401,

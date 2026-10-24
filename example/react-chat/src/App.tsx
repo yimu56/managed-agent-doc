@@ -496,11 +496,7 @@ export function App() {
                         />
                     </>
                 )}
-                <button
-                    type="button"
-                    onClick={connect}
-                    disabled={!credentialsFilled(credentials)}
-                >
+                <button type="button" onClick={connect} disabled={!credentialsFilled(credentials)}>
                     连接
                 </button>
                 <span className={connected ? 'status on' : 'status'}>

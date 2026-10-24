@@ -2,14 +2,13 @@
 
 一个可以直接对话的网页：顶部填凭证、选 Agent，左侧切换会话，右侧流式对话。
 
-```
-react-chat/
-├── server/api.ts   全部 SDK 调用（挂在 Vite 开发服务器的 /api 下）
-├── src/App.tsx     页面
-├── src/api.ts      页面调用 /api 的封装
-├── src/types.ts    页面与服务共用的消息结构
-└── vite.config.ts
-```
+| 文件 | 内容 |
+|------|------|
+| `server/api.ts` | 全部 SDK 调用（挂在 Vite 开发服务器的 `/api` 下） |
+| `src/App.tsx` | 页面 |
+| `src/api.ts` | 页面调用 `/api` 的封装 |
+| `src/types.ts` | 页面与服务共用的消息结构 |
+| `vite.config.ts` | Vite 配置 |
 
 ## 跑起来
 

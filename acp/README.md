@@ -304,6 +304,21 @@ Acp-Connection-Id: lc1.MTEu...
 | `image` | `data`（base64）、`mimeType`、`uri?` | `data` 不带 `data:` 前缀，必须是完整有效的图片，残缺图片会导致本轮 `stopReason` 为 `refusal` |
 | `resource_link` | `uri`、`name`、`mimeType?`、`size?`、`title?` | `uri` 必须是公网可以 GET 的 http(s) 地址，`file://` 和内网地址都不行；单个文件最大 100 MiB |
 
+连接器需要动态 API Key 时，放在 `params._meta["X-MCP-Key"]`，值是一个对象，键名和取值由连接器决定。只对本轮生效，后续每轮需要时都要再带：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "2109950138386931712",
+    "prompt": [{ "type": "text", "text": "查一下我本月的订单" }],
+    "_meta": { "X-MCP-Key": { "key1": "123456", "tenant_id": "tenant-9" } }
+  }
+}
+```
+
 结果：
 
 ```json

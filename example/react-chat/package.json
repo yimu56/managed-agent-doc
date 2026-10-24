@@ -9,7 +9,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@tencent-ai/managed-agent-sdk": "^0.0.3",
+    "@tencent-ai/managed-agent-sdk": "^0.0.4",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "react-markdown": "^10.1.0",

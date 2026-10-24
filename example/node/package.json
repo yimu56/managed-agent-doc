@@ -8,7 +8,7 @@
     "start": "node main.mjs"
   },
   "dependencies": {
-    "@tencent-ai/managed-agent-sdk": "^0.0.2"
+    "@tencent-ai/managed-agent-sdk": "^0.0.4"
   },
   "engines": {
     "node": ">=20.19.0"

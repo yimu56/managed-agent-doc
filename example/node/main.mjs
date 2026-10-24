@@ -12,25 +12,39 @@
  *   ⑤ 运维类接口
  *   ⑥ 清理
  *
- * 运行：
+ * 运行（两种后端二选一）：
+ *   # 腾讯云 API
  *   export TENCENTCLOUD_SECRET_ID=AKID...
  *   export TENCENTCLOUD_SECRET_KEY=...
+ *   # WorkBuddy OpenAPI（设置了 WORKBUDDY_API_KEY 时使用）
+ *   export WORKBUDDY_ENTERPRISE_ID=...
+ *   export WORKBUDDY_API_KEY=ck_...
+ *
  *   npm install && node main.mjs
  *
- * ⚠️ 第 ④ 步拉起真实沙箱并消耗 token。结尾的 `agent.delete()` 会级联删掉
+ * ⚠️ 第 ④ 步拉起真实沙箱并消耗 token。结尾的 `agent.delete()` 会一并删除
  *    版本与会话，但中途 Ctrl-C 会留下计费资源 —— 那时要手动删掉打印出的
- *    AgentId。会话本身没有单独的销毁接口，只能靠删 Agent 回收。
+ *    AgentId。会话本身没有单独的销毁接口，只能靠删除 Agent 回收。
  */
 import { Agent, ManagedAgentClient, ManifestBuilder } from '@tencent-ai/managed-agent-sdk';
 
 /**
- * 凭证默认从 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` 读。
- * 也可以显式传：`new ManagedAgentClient({ credentials: { secretId, secretKey } })`。
+ * 设置了 `WORKBUDDY_API_KEY` 时使用 OpenAPI，企业 ID 与 API key 从环境变量读取；
+ * 否则使用腾讯云 API，密钥从 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` 读取。
+ * 两者都可以显式传入：`{ openapi: { enterpriseId, apiKey } }` 或
+ * `{ credentials: { secretId, secretKey } }`。
  *
  * 想看 SDK 内部日志（换票、建连、重连）就加上 logger：
- *   new ManagedAgentClient({ logger: { enable: true, level: 'debug' } })
+ *   new ManagedAgentClient({ logger: { level: 'debug' } })
  */
-const client = new ManagedAgentClient();
+const useOpenApi = Boolean(process.env.WORKBUDDY_API_KEY);
+const client = new ManagedAgentClient(useOpenApi ? { openapi: {} } : {});
+
+/**
+ * 'auto' 让平台自动选模型。要指定具体模型就填第 ① 步列出的 ModelId。
+ * 控制面不校验这个值，填错要到第 ④ 步 prompt 时才会暴露。
+ */
+const MODEL = 'auto';
 
 // ════════════════════════════════════════════════════════════
 // ① 探索平台资源 —— 全部只读，不产生任何费用
@@ -77,7 +91,7 @@ async function exploreCatalog() {
 
 /**
  * manifest 描述 Agent 的能力：提示词、技能、专家、密钥、环境变量。
- * 创建时服务端会自动附带一个 `default` 版本承载这份 manifest。
+ * 创建时服务端会自动附带一个 `default` 版本，承载这份 manifest 与 model。
  *
  * 注意 `agents.create()` **同名不去重**，重复跑会建出多个 Agent，
  * 所以这里名字带了时间戳。
@@ -93,9 +107,7 @@ async function createAgent() {
 
     const agent = await client.agents.create({
         agentName: `示例-${Date.now().toString(36)}`, // 2~20 字符
-        // 'auto' 让平台自动选模型。要钉死具体模型就填上面列出的 ModelId，
-        // 控制面不校验这个值，填错要到 ④ 步 prompt 时才会暴露。
-        model: 'auto',
+        model: MODEL, // 写到 default 版本；不传时 default 版本没有模型，对话会被拒绝
         manifest,
         description: 'SDK 入门示例创建，可安全删除',
     });
@@ -127,8 +139,9 @@ async function inspectVersions(agent) {
         console.log(`    · ${v.VersionName}（${v.VersionType}）${v.Status}`);
     }
 
-    // 建新版本：manifest 实际必填
+    // 建新版本：manifest 必填；model 不继承 default 版本，要用它对话就必须传
     const tested = await agent.versions.create({
+        model: MODEL,
         manifest: new ManifestBuilder().systemPrompt('你是一个只用一个词回答的助手。').build(),
         description: '示例：更严格的提示词',
     });
@@ -156,7 +169,7 @@ async function inspectVersions(agent) {
 // ════════════════════════════════════════════════════════════
 
 /**
- * 会话即沙箱。服务端没有单独的会话销毁接口，只能靠删 Agent 级联回收，
+ * 会话即沙箱。服务端没有单独的会话销毁接口，删除 Agent 时会话一并删除，
  * 所以这里只建一个会话并全程复用。
  *
  * @param {Agent} agent
@@ -262,7 +275,7 @@ async function showMaintenance(agent) {
 // ════════════════════════════════════════════════════════════
 
 async function main() {
-    console.log(`地域 ${client.region}\n`);
+    console.log(useOpenApi ? 'WorkBuddy OpenAPI\n' : `地域 ${client.region}\n`);
 
     await exploreCatalog();
     const agent = await createAgent();
@@ -274,8 +287,9 @@ async function main() {
     } finally {
         // 放在 finally：上面任何一步抛错都不会留下计费资源
         console.log('\n【6/6】清理');
-        await agent.delete(); // 级联删除版本与会话
+        await agent.delete(); // 版本与会话一并删除
         console.log(`  已删除 ${agent.agentId}`);
+        await client.close();
     }
 }
 

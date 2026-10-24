@@ -10,15 +10,20 @@
     ⑤ 运维类接口
     ⑥ 清理
 
-运行::
+运行（两种后端二选一）::
 
+    # 腾讯云 API
     export TENCENTCLOUD_SECRET_ID=AKID...
     export TENCENTCLOUD_SECRET_KEY=...
+    # WorkBuddy OpenAPI（设置了 WORKBUDDY_API_KEY 时使用）
+    export WORKBUDDY_ENTERPRISE_ID=...
+    export WORKBUDDY_API_KEY=ck_...
+
     pip install -r requirements.txt && python main.py
 
-⚠️ 第 ④ 步拉起真实沙箱并消耗 token。结尾的 ``agent.delete()`` 会级联删掉
+⚠️ 第 ④ 步拉起真实沙箱并消耗 token。结尾的 ``agent.delete()`` 会一并删除
    版本与会话，但中途 Ctrl-C 会留下计费资源 —— 那时要手动删掉打印出的
-   AgentId。会话本身没有单独的销毁接口，只能靠删 Agent 回收。
+   AgentId。会话本身没有单独的销毁接口，只能靠删除 Agent 回收。
 """
 
 import asyncio
@@ -43,6 +48,10 @@ from managed_agent_sdk import (
     PromptOpts,
     UpdateAgentOpts,
 )
+
+# "auto" 让平台自动选模型。要指定具体模型就填第 ① 步列出的 ModelId。
+# 控制面不校验这个值，填错要到第 ④ 步 prompt 时才会暴露。
+MODEL = "auto"
 
 # ════════════════════════════════════════════════════════════
 # ① 探索平台资源 —— 全部只读，不产生任何费用
@@ -96,7 +105,7 @@ async def explore_catalog(client: ManagedAgentClient) -> None:
 async def create_agent(client: ManagedAgentClient) -> Agent:
     """manifest 描述 Agent 的能力：提示词、技能、专家、密钥、环境变量.
 
-    创建时服务端会自动附带一个 ``default`` 版本承载这份 manifest。
+    创建时服务端会自动附带一个 ``default`` 版本，承载这份 manifest 与 model。
 
     注意 ``agents.create()`` **同名不去重**，重复跑会建出多个 Agent，
     所以这里名字带了时间戳。
@@ -114,9 +123,7 @@ async def create_agent(client: ManagedAgentClient) -> Agent:
     agent = await client.agents.create(
         CreateAgentOpts(
             agent_name=f"示例-{int(time.time()) % 100000}",  # 2~20 字符
-            # "auto" 让平台自动选模型。要钉死具体模型就填上面列出的 ModelId，
-            # 控制面不校验这个值，填错要到 ④ 步 prompt 时才会暴露。
-            model="auto",
+            model=MODEL,  # 写到 default 版本；不传时 default 版本没有模型，对话会被拒绝
             manifest=manifest,
             description="SDK 入门示例创建，可安全删除",
         )
@@ -147,9 +154,10 @@ async def inspect_versions(agent: Agent) -> None:
     for v in versions.items:
         print(f"    · {v.get('VersionName')}（{v.get('VersionType')}）{v.get('Status')}")
 
-    # 建新版本：manifest 实际必填
+    # 建新版本：manifest 必填；model 不继承 default 版本，要用它对话就必须传
     tested = await agent.versions.create(
         CreateVersionOpts(
+            model=MODEL,
             manifest=ManifestBuilder().system_prompt("你是一个只用一个词回答的助手。").build(),
             description="示例：更严格的提示词",
         )
@@ -183,7 +191,7 @@ async def inspect_versions(agent: Agent) -> None:
 async def run_conversation(agent: Agent) -> None:
     """会话即沙箱.
 
-    服务端没有单独的会话销毁接口，只能靠删 Agent 级联回收，
+    服务端没有单独的会话销毁接口，删除 Agent 时会话一并删除，
     所以这里只建一个会话并全程复用。
     """
     print("\n【4/6】对话（拉起沙箱 + 消耗 token）")
@@ -295,7 +303,8 @@ async def show_maintenance(agent: Agent) -> None:
 
 async def main() -> None:
     # 设置了应用凭证（WORKBUDDY_API_KEY）时使用 OpenAPI；
-    # 服务地址固定，企业 ID 与 API key 从环境变量读取。
+    # 服务地址默认用 SDK 内置值（OpenApiOpts.endpoint 可覆盖），
+    # 企业 ID 与 API key 从环境变量读取。
     openapi = OpenApiOpts() if os.environ.get("WORKBUDDY_API_KEY") else None
     async with ManagedAgentClient(ClientOpts(openapi=openapi)) as client:
         print("WorkBuddy OpenAPI\n" if openapi else f"地域 {client.region}\n")
@@ -310,7 +319,7 @@ async def main() -> None:
         finally:
             # 放在 finally：上面任何一步抛错都不会留下计费资源
             print("\n【6/6】清理")
-            await agent.delete()  # 级联删除版本与会话
+            await agent.delete()  # 版本与会话一并删除
             print(f"  已删除 {agent.agent_id}")
 
 
