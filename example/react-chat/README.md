@@ -5,6 +5,7 @@
 | 文件 | 内容 |
 |------|------|
 | `server/api.ts` | 全部 SDK 调用（挂在 Vite 开发服务器的 `/api` 下） |
+| `server-python/main.py` | 同一套接口的 Python（FastAPI）实现 |
 | `src/App.tsx` | 页面 |
 | `src/api.ts` | 页面调用 `/api` 的封装 |
 | `src/types.ts` | 页面与服务共用的消息结构 |
@@ -12,16 +13,38 @@
 
 ## 跑起来
 
-需要 Node ≥ 20.19。
+需要 Node ≥ 20.19。在示例目录里一条命令选择后端：
+
+```bash
+./start.sh node      # /api 由 Node 服务端处理（默认）
+./start.sh python    # /api 由 Python 服务端处理，需要 Python ≥ 3.10 与 uv
+```
+
+打开 <http://127.0.0.1:5173>，在顶部选择接入方式并填凭证，点「连接」，选择一个
+Agent。示例只列出已有 Agent，不负责创建，可以先跑 [`../node`](../node) 示例或在
+控制台建一个。Ctrl+C 退出时 Python 模式下的 FastAPI 服务会一并结束。
+
+<details>
+<summary>不用脚本时</summary>
+
+Node 后端：
 
 ```bash
 npm install
 npm run dev
 ```
 
-打开 <http://127.0.0.1:5173>，在顶部选择接入方式并填凭证，点「连接」，选择一个
-Agent。示例只列出已有 Agent，不负责创建，可以先跑 [`../node`](../node) 示例或在
-控制台建一个。
+Python 后端（两个终端）：
+
+```bash
+cd server-python
+uv run main.py
+```
+
+```bash
+npm run dev:py
+```
+</details>
 
 两种接入方式：
 
@@ -49,6 +72,10 @@ SDK 需要在 Node 里运行（云 API 要用 SecretKey 签名），不能放进
 
 这只适合本地体验。正式产品应把凭证放在自己的后端，不要让用户在页面上填写。
 
+发送区上方有一个「连接器动态 API Key」输入框：Agent 的连接器调用外部服务需要
+API Key 时，填入 JSON 对象（键名与取值由连接器决定，如 `{"key1": "xxx"}`），随
+本轮 `session.prompt` 的 `mcpKey` 透传给服务端，只对发送的这轮生效；留空不传。
+
 ## ⚠️ 会产生费用
 
 点「+ 新对话」会拉起一个**真实沙箱**并开始计费，发送消息会消耗 token。服务端
@@ -62,8 +89,7 @@ SDK 需要在 Node 里运行（云 API 要用 SecretKey 签名），不能放进
 | 左侧会话列表 | `client.agents.get()` → `agent.sessions.list()` |
 | 新对话 | `client.agents.get()` → `agent.sessions.create()` |
 | 切换会话加载历史 | `client.sessions.get()` → `session.messages()`，含 `TOOL` 事件 |
-| 发送消息 | `session.prompt(text, { onChunk, signal })`，回复文本在 `onChunk` 里 |
-| 回复、思考过程、工具调用 | `onChunk` 中的 `agent_message_chunk` / `agent_thought_chunk` / `tool_call` 与 `tool_call_update` |
+| 发送消息 | `session.prompt(text, { onChunk, signal })`，回复文本在 `onChunk` 里；填了动态 API Key 时再传 `mcpKey` || 回复、思考过程、工具调用 | `onChunk` 中的 `agent_message_chunk` / `agent_thought_chunk` / `tool_call` 与 `tool_call_update` |
 | 提问表单、提交与跳过 | `session.prompt()` 的 `onQuestion` 回调：提问经 SSE 推给页面，页面作答后由 `POST /api/sessions/:id/questions/:requestId` 交回回调；回调的 `signal` 中止时收起表单 |
 | 停止 | `session.cancel()` |
 | 助手气泡底部的用量（对话中实时刷新） | `onChunk` 中的 `usage_update`，经 `readUsageUpdate()` 读取服务端扩展字段；本轮结束再合并 `prompt()` 返回值的 `usage` 与 `traceId` |

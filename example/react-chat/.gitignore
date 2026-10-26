@@ -2,3 +2,4 @@ node_modules/
 dist/
 .wma-log/
 package-lock.json
+server-python/.venv/

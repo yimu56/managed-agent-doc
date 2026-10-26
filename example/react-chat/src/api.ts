@@ -97,12 +97,13 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 export async function streamPrompt(
     sessionId: string,
     text: string,
+    mcpKey: Record<string, unknown> | undefined,
     onEvent: (event: StreamEvent) => void,
 ): Promise<void> {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {
         method: 'POST',
         headers: headers(),
-        body: JSON.stringify({ text }),
+        body: JSON.stringify(mcpKey === undefined ? { text } : { text, mcpKey }),
     });
     if (!res.ok || !res.body) {
         throw new Error(errorText(await res.json()));

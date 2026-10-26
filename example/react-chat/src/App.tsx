@@ -255,6 +255,7 @@ export function App() {
     const [sessionId, setSessionId] = useState('');
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [input, setInput] = useState('');
+    const [mcpKeyText, setMcpKeyText] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const stopped = useRef(false);
@@ -375,9 +376,31 @@ export function App() {
         }
     }
 
+    /** 输入框里的 mcpKey 文本解析成对象；填了但不是 JSON 对象时报错并返回 null */
+    function parseMcpKey(): Record<string, unknown> | null | undefined {
+        const raw = mcpKeyText.trim();
+        if (!raw) {
+            return undefined;
+        }
+        try {
+            const parsed = JSON.parse(raw) as unknown;
+            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+                throw new Error();
+            }
+            return parsed as Record<string, unknown>;
+        } catch {
+            setError('动态 API Key 必须是 JSON 对象，如 {"key1": "xxx"}');
+            return null;
+        }
+    }
+
     async function send() {
         const text = input.trim();
         if (!text || busy || !sessionId) {
+            return;
+        }
+        const mcpKey = parseMcpKey();
+        if (mcpKey === null) {
             return;
         }
         setInput('');
@@ -390,7 +413,7 @@ export function App() {
             { role: 'assistant', parts: [] },
         ]);
         try {
-            await streamPrompt(sessionId, text, onEvent);
+            await streamPrompt(sessionId, text, mcpKey, onEvent);
         } catch (e) {
             patchLast((m) => ({ ...m, note: (e as Error).message }));
         } finally {
@@ -559,6 +582,15 @@ export function App() {
                         <div ref={bottom} />
                     </div>
 
+                    <div className="mcp-key-row">
+                        <input
+                            className="mcp-key"
+                            placeholder='连接器动态 API Key（JSON 对象，如 {"key1": "xxx"}），留空不传，只对发送的这轮生效'
+                            value={mcpKeyText}
+                            onChange={(e) => setMcpKeyText(e.target.value)}
+                            disabled={!sessionId}
+                        />
+                    </div>
                     <div className="composer">
                         <textarea
                             rows={3}

@@ -392,6 +392,20 @@ button:disabled {
     padding: 12px 24px 4px;
 }
 
+/* 发送区上方的连接器动态 API Key 输入框 */
+.mcp-key-row {
+    padding: 0 24px;
+}
+
+.mcp-key-row .mcp-key {
+    width: 100%;
+    font:
+        13px / 1.5 ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        monospace;
+}
+
 .composer textarea {
     flex: 1;
     resize: none;

@@ -6,10 +6,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:py": "BACKEND=python vite",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@tencent-ai/managed-agent-sdk": "^0.0.4",
+    "@tencent-ai/managed-agent-sdk": "^0.0.5",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "react-markdown": "^10.1.0",

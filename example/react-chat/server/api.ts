@@ -430,9 +430,15 @@ function askPage(
  * 回复文本、思考过程、工具调用、提问，最后是一条 done 或 error。
  */
 async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
-    const { text } = await readJson(req);
+    const { text, mcpKey } = await readJson(req);
     if (typeof text !== 'string' || !text.trim()) {
         throw new HttpError(400, '消息不能为空');
+    }
+    if (
+        mcpKey !== undefined &&
+        (typeof mcpKey !== 'object' || mcpKey === null || Array.isArray(mcpKey))
+    ) {
+        throw new HttpError(400, 'mcpKey 必须是 JSON 对象');
     }
     const session = await getSession(entry, sessionId);
 
@@ -455,6 +461,8 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
     try {
         const result = await session.prompt(text, {
             signal: abort.signal,
+            // 连接器的动态 API Key，只对本轮生效，页面填了才传
+            mcpKey: mcpKey as Record<string, unknown> | undefined,
             // 回复文本只在流式回调里，不在返回值里
             onChunk: (notification) => {
                 const event = toStreamEvent(notification, toolStarts);
