@@ -7,14 +7,17 @@
   "scripts": {
     "dev": "vite",
     "dev:py": "BACKEND=python vite",
+    "dev:direct": "BACKEND=direct vite",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@tencent-ai/managed-agent-sdk": "^0.0.5",
+    "eventsource-parser": "^4.1.3",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "tencentcloud-sdk-nodejs-common": "^4.1.220"
   },
   "devDependencies": {
     "@types/node": "^22.20.0",

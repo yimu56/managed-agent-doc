@@ -11,5 +11,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "server", "vite.config.ts"]
+  "include": ["src", "server", "server-direct", "vite.config.ts"]
 }

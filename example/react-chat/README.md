@@ -5,6 +5,8 @@
 | 文件 | 内容 |
 |------|------|
 | `server/api.ts` | 全部 SDK 调用（挂在 Vite 开发服务器的 `/api` 下） |
+| `server/display.ts` | 工具调用简述、输入输出格式化、历史消息合并（两套 Node 服务共用） |
+| `server-direct/` | 同一套接口的直连实现：不用 SDK，直接调用控制面（云 API 或 OpenAPI）与 ACP 接口 |
 | `server-python/main.py` | 同一套接口的 Python（FastAPI）实现 |
 | `src/App.tsx` | 页面 |
 | `src/api.ts` | 页面调用 `/api` 的封装 |
@@ -18,6 +20,7 @@
 ```bash
 ./start.sh node      # /api 由 Node 服务端处理（默认）
 ./start.sh python    # /api 由 Python 服务端处理，需要 Python ≥ 3.10 与 uv
+./start.sh direct    # /api 由直连服务处理（不用 SDK）
 ```
 
 打开 <http://127.0.0.1:5173>，在顶部选择接入方式并填凭证，点「连接」，选择一个
@@ -94,6 +97,49 @@ API Key 时，填入 JSON 对象（键名与取值由连接器决定，如 `{"ke
 | 停止 | `session.cancel()` |
 | 助手气泡底部的用量（对话中实时刷新） | `onChunk` 中的 `usage_update`，经 `readUsageUpdate()` 读取服务端扩展字段；本轮结束再合并 `prompt()` 返回值的 `usage` 与 `traceId` |
 | 历史回复的用量 | `session.messages()` 中一轮收尾的 `ASSISTANT` 事件带的 `Message.TokenUsage` |
+
+## 直连服务（不用 SDK）
+
+`server-direct/` 用 HTTP 直接调用控制面与 ACP 数据面，路由、请求头、SSE 事件格式与
+`server/api.ts` 相同，页面不用改，两种接入方式都支持。云 API 的 TC3 签名由腾讯云官方
+通用客户端 `tencentcloud-sdk-nodejs-common` 完成，SSE 由 `eventsource-parser` 解析。
+两种接入方式只在控制面的传输（`ControlPlaneTransport`）上不同，数据面与其余代码共用。
+协议细节（请求头、报文、错误对照）见 [ACP 接入文档](../../acp/README.md)。
+
+| 文件 | 内容 |
+|---|---|
+| `server-direct/api.ts` | 路由与接口 |
+| `server-direct/control-plane.ts` | 页面用到的 7 个控制面操作（与接入方式无关） |
+| `server-direct/capi.ts` | 云 API 传输 |
+| `server-direct/openapi.ts` | OpenAPI 传输：Action 映射成 REST 请求，出参键名转回 PascalCase |
+| `server-direct/token.ts` | 数据面 token 的缓存与提前刷新 |
+| `server-direct/acp.ts` | ACP 连接：GET 长连接、POST、DELETE、断线重连 |
+| `server-direct/session.ts` | 连接复用、按顺序执行每一轮、取消、提问作答 |
+| `server-direct/question.ts` | `_codebuddy.ai/question` 的解析与应答 |
+
+| 页面操作 | 云 API Action | OpenAPI 请求 |
+|---|---|---|
+| Agent 下拉框 | `DescribeAgentList` | `GET /agents?pageSize=100` |
+| 左侧会话列表 | `DescribeAgentSessionList`（`AgentId` 过滤） | `GET /sessions?AgentId=…&pageSize=100` |
+| 新对话 | `CreateAgentSession`，再 `DescribeAgentSession` 取创建时间 | `POST /agents/{AgentId}/sessions`，再 `GET /agents/{AgentId}/sessions/{SessionId}` |
+| 切换会话加载历史 | `DescribeMessageEventList`，`Offset=0, Limit=100`（Offset 从最新一条往前数，这一页就是最近的消息） | `GET /message-events?agentId=…&sessionId=…&pageSize=100` |
+| 发送消息前建立连接 | `DescribeAgentSession` 取 `EndpointSet`，`DescribeUserAccessToken` 换取 token | `GET /agents/{AgentId}/sessions/{SessionId}`，`POST /user-access-token` |
+
+OpenAPI 的路径前缀是 `https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent`。
+会话详情的路径需要 AgentId，直连服务还不知道某个会话属于哪个 Agent 时，先用
+`GET /sessions?SessionId=…&pageSize=1` 查出来。
+
+ACP 一轮对话的顺序：GET `{EndpointSet[].Url}/v1/agents/acp` 建立 SSE 长连接（请求头
+`Authorization: Bearer <token>`、`X-Agent-Session-Id`），POST `initialize`、
+`session/load`、`session/prompt`；`session/update` 通知转成页面事件，
+`_codebuddy.ai/question` 请求推给页面作答；「停止」发 `session/cancel` 通知。
+连接在多轮之间复用，浏览器中途断开时关闭连接，下一轮重新建立。
+
+设置 `DIRECT_DEBUG=1` 可以看到建立连接、重连、忽略的通知等调试日志（不含对话内容）：
+
+```bash
+DIRECT_DEBUG=1 npm run dev:direct
+```
 
 ## 排障
 

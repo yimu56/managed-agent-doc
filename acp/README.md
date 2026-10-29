@@ -4,7 +4,9 @@
 协议本身的定义见 [ACP 官方规范](https://agentclientprotocol.com)；本文只写本平台的接入方式、
 传输细节和服务端的扩展字段。
 
-文中标注「实测」的报文与状态码，取自 2026-10 对生产环境的抓包。
+按本文实现的代码示例见 [§9 示例代码](#9-示例代码)：网页对话示例的直连服务
+[`example/react-chat/server-direct/`](../example/react-chat/server-direct/)，不用 SDK，
+支持云 API 与 OpenAPI 两种接入方式。
 
 ## 目录
 
@@ -16,17 +18,24 @@
 - [6. 错误对照](#6-错误对照)
 - [7. 默认参数](#7-默认参数)
 - [8. 调用示例](#8-调用示例)
+- [9. 示例代码](#9-示例代码)
 
 ---
 
 ## 1. 整体流程
 
-接入分两段：控制面用腾讯云 API（TC3 签名）创建会话、换取数据面 token；数据面用 ACP 协议对话。
+接入分两段：控制面创建会话、换取数据面 token；数据面用 ACP 协议对话。控制面有两种接入方式，
+提供的能力相同，任选一种：
+
+| 接入方式 | 凭证 | 说明 |
+|------|------|------|
+| 腾讯云 API | 腾讯云子账号的 SecretId / SecretKey | TC3 签名，见 [§2.1](#21-创建会话) |
+| WorkBuddy OpenAPI | 企业 ID + API key | REST 接口，见 [§2.4](#24-使用-openapi) |
 
 ```mermaid
 sequenceDiagram
     participant C as 客户端
-    participant API as 腾讯云 API
+    participant API as 控制面（云 API 或 OpenAPI）
     participant ACP as ACP 接入点
 
     C->>API: CreateAgentSession(AgentId)
@@ -105,6 +114,34 @@ ACP 地址 = https://01M4TBXRFJXWFBET06Z82SAJM4.ma.workbuddy.cn/v1/agents/acp
 - 收到 401 时作废缓存并重新换取；收到 403 不要换 token 重试，权限不会因此改变。
 - `AccessToken` 为空，通常是子账号没有绑定企业身份。
 
+### 2.4 使用 OpenAPI
+
+§2.1 ~ §2.3 用到的三个云 API 操作，在 WorkBuddy OpenAPI 上都有对应的 REST 接口，得到的
+`SessionId`、`EndpointSet`、`AccessToken` 与云 API 相同，之后的 ACP 接入完全一样。
+
+| 项目 | 值 |
+|------|------|
+| 地址前缀 | `https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent` |
+| 鉴权 | `ck_` 开头的开放平台 key 放在 `X-Api-Key: <key>`；`pt_` 开头的幻影令牌放在 `Authorization: Bearer <key>` |
+| 响应 | `{"code":0,"data":{...},"msg":"","requestId":"..."}`，HTTP 2xx 且 `code` 为 `0` 时成功，`data` 的键名是 camelCase（如 `sessionId`、`endpointSet`、`accessToken`）；`code` 不为 `0` 时 `code` 是与云 API 相同的错误码字符串，`msg` 是原因 |
+
+| 云 API | OpenAPI | 说明 |
+|------|------|------|
+| `CreateAgentSession` | `POST /agents/{AgentId}/sessions`，请求体 `{"AgentId":"..."}` | 同样不是幂等的 |
+| `DescribeAgentSession` | `GET /agents/{AgentId}/sessions/{SessionId}` | 路径里要有 `AgentId` |
+| `DescribeUserAccessToken` | `POST /user-access-token`，请求体 `{}` | |
+
+只知道 `SessionId` 时，先用 `GET /sessions?SessionId=<SessionId>&pageSize=1` 查会话列表，从
+`data.sessionSet[0].agentId` 得到 `AgentId`。
+
+API key 不对或企业 ID 不对时，网关直接拒绝，响应体不是上面的格式：
+
+| 场景 | 响应 |
+|------|------|
+| `ck_` key 格式不对 | `401` `{"message":"invalid_format"}` |
+| `pt_` 令牌无效或过期 | `401` `{"error_description":"invalid or expired token","error":"invalid_token"}` |
+| key 不属于该企业 | `403` `{"error":{"message":"api key is not authorized for this enterprise",...}}` |
+
 ---
 
 ## 3. 传输层
@@ -139,10 +176,10 @@ X-Agent-Session-Id: 2109950138386931712
 Accept: text/event-stream
 ```
 
-成功时返回 `200`、`Content-Type: text/event-stream`，响应头 `Acp-Connection-Id` 带连接 ID（实测是一段较长的不透明字符串，原样保存即可）。
+成功时返回 `200`、`Content-Type: text/event-stream`，响应头 `Acp-Connection-Id` 带连接 ID（一段较长的不透明字符串，原样保存即可）。
 响应头里没有 `Acp-Connection-Id` 时视为建连失败。
 
-SSE 帧格式（实测）：
+SSE 帧格式：
 
 ```text
 :
@@ -181,13 +218,13 @@ POST 的响应有三种形式，客户端都要处理：
 | `200`，`Content-Type: text/event-stream` | 在后台读完这条 SSE 流，其中的 JSON-RPC 消息与 GET 流同样处理；不要阻塞等待它结束再发下一条 POST |
 | `200`，`Content-Type: application/json` | 响应体就是一条 JSON-RPC 消息 |
 
-实测各方法的响应：
+各方法的响应：
 
 | 方法 | HTTP 响应 | 结果从哪里返回 |
 |------|------|------|
 | `initialize` | `202` 空响应体 | GET 的 SSE 流 |
 | `session/load` | `202` 空响应体 | GET 的 SSE 流 |
-| `session/prompt` | `200` `text/event-stream`，整轮结束后才关闭 | 两种都实测出现过：POST 返回的 SSE 流（同时带有 `_codebuddy.ai/teams` 通知），或 GET 的 SSE 流（POST 的流里只有注释行） |
+| `session/prompt` | `200` `text/event-stream`，整轮结束后才关闭 | 两种都可能：POST 返回的 SSE 流（同时带有 `_codebuddy.ai/teams` 通知），或 GET 的 SSE 流（POST 的流里只有注释行） |
 | `session/cancel` | `202` 空响应体 | 通知没有结果 |
 
 所以客户端要同时读取 GET 的流和 POST 返回的流，按 JSON-RPC 的 `id` 把结果和请求对应起来。
@@ -209,7 +246,7 @@ X-Agent-Session-Id: 2109950138386931712
 Acp-Connection-Id: lc1.MTEu...
 ```
 
-实测返回 `204`。DELETE 失败可以忽略，服务端会超时回收连接。DELETE 只关闭连接，会话和沙箱仍然存在，可以重新建连继续对话。
+返回 `204`。DELETE 失败可以忽略，服务端会超时回收连接。DELETE 只关闭连接，会话和沙箱仍然存在，可以重新建连继续对话。
 
 ---
 
@@ -220,7 +257,7 @@ Acp-Connection-Id: lc1.MTEu...
 
 ### 4.1 `initialize`
 
-请求（实测）：
+请求：
 
 ```json
 {
@@ -238,7 +275,7 @@ Acp-Connection-Id: lc1.MTEu...
 
 客户端没有本地文件系统和终端，`fs` 两项都声明为 `false`。
 
-结果（实测）：
+结果：
 
 ```json
 {
@@ -259,7 +296,7 @@ Acp-Connection-Id: lc1.MTEu...
 
 ### 4.2 `session/load`
 
-请求（实测）：
+请求：
 
 ```json
 {
@@ -369,7 +406,7 @@ Acp-Connection-Id: lc1.MTEu...
 
 | 字段 | 说明 |
 |------|------|
-| `data.category` | 分类，实测有 `rate_limit` / `internal`，服务端可能新增取值，不要只按已知取值判断 |
+| `data.category` | 分类，已知取值有 `rate_limit` / `internal`，服务端可能新增取值，不要只按已知取值判断 |
 | `data.details` | 给人看的完整描述，可以直接展示 |
 | `data.requestId` | 服务端请求 ID，报障时提供 |
 | `data.statusCode` | 底层 HTTP 状态码 |
@@ -407,11 +444,11 @@ Acp-Connection-Id: lc1.MTEu...
 | `available_commands_update` | 可用命令变化 |
 | `current_mode_update` | 当前模式变化 |
 | `config_option_update` | 配置项变化 |
-| `session_info_update` | 会话状态变化，状态在 `update._meta["codebuddy.ai"].status`，实测有 `planning`、`working`、`completed` |
+| `session_info_update` | 会话状态变化，状态在 `update._meta["codebuddy.ai"].status`，取值有 `planning`、`working`、`completed` |
 | `usage_update` | 上下文占用情况 |
-| `session_end` | 本轮结束（服务端扩展，实测在 `usage_update` 之后出现） |
+| `session_end` | 本轮结束（服务端扩展，在 `usage_update` 之后出现） |
 
-实测一轮简单问答的通知顺序：若干 `session_info_update` → 若干 `agent_thought_chunk` → 若干 `agent_message_chunk` → `usage_update` → `session_end` → `session_info_update`。
+一轮简单问答的通知顺序：若干 `session_info_update` → 若干 `agent_thought_chunk` → 若干 `agent_message_chunk` → `usage_update` → `session_end` → `session_info_update`。
 
 `usage_update` 的字段：
 
@@ -428,8 +465,9 @@ Acp-Connection-Id: lc1.MTEu...
 
 ### 4.5 扩展通知
 
-服务端还会推送方法名以 `_` 开头的扩展通知，例如实测出现的 `_codebuddy.ai/teams`（消息排队、开始处理等状态）。
-不需要时直接忽略，不要对它们回复错误。
+服务端还会推送方法名以 `_` 开头的扩展通知，例如 `_codebuddy.ai/teams`（消息排队、开始处理等状态）。
+还会推送 `session/endTurn` 通知，方法名不带 `_`，也不在 ACP 规范里。
+这些通知不需要时直接忽略，不要对它们回复错误。
 
 ### 4.6 `session/cancel`
 
@@ -439,7 +477,7 @@ Acp-Connection-Id: lc1.MTEu...
 { "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "2109950138386931712" } }
 ```
 
-实测行为：
+行为：
 
 | 观察项 | 结果 |
 |------|------|
@@ -553,10 +591,11 @@ Acp-Connection-Id: lc1.MTEu...
 
 ## 6. 错误对照
 
-| 场景 | 实测响应 | 处理方式 |
+| 场景 | 响应 | 处理方式 |
 |------|------|------|
 | 缺少 `Authorization` 或 token 无效 | `401`，响应体是网关的 HTML 页面 | 作废 token 缓存，重新调用 `DescribeUserAccessToken` 后重试一次 |
 | 已认证但没有权限 | `403` | 不要重试，检查账号权限 |
+| 当前账号对该会话没有对话权限（如别人创建的会话） | GET 返回 `403` `{"error":"backend GET /acp returned 403: {\"code\":403,\"msg\":\"agentos Lamp API returned status 403: actor has no runtime role\"}"}` | 不要重试，用当前账号新建一个会话 |
 | 缺少 `X-Agent-Session-Id` | `400` `{"error":"X-Agent-Session-Id header is required"}` | 补上请求头 |
 | 会话不属于该接入点的 Agent，或会话不存在 | `502` `{"error":"failed to resolve backend endpoint: ... session ... not found for agent ..."}` | 检查 `SessionId` 与 `EndpointSet` 是否来自同一个会话 |
 | GET 响应头没有 `Acp-Connection-Id` | — | 视为建连失败 |
@@ -637,7 +676,7 @@ acp_post -d '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVe
 acp_post -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/load\",\"params\":{\"sessionId\":\"$SESSION_ID\",\"cwd\":\"/workspace\",\"mcpServers\":[]}}"
 ```
 
-两条都返回 `HTTP 202`，结果在 `acp-stream.log` 里（实测）：
+两条都返回 `HTTP 202`，结果在 `acp-stream.log` 里：
 
 ```text
 data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"elicitation":{"form":true,"url":true}},"agentInfo":{"name":"cloud-agent","version":"1.0.0"}}}
@@ -656,7 +695,7 @@ acp_post \
   -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"$SESSION_ID\",\"prompt\":[{\"type\":\"text\",\"text\":\"用一句话介绍你自己\"}]}}"
 ```
 
-实测输出（省略了注释行里的大量空格），本轮结果在 POST 的响应体里：
+输出如下（省略了注释行里的大量空格），本轮结果在 POST 的响应体里：
 
 ```text
 :
@@ -672,7 +711,7 @@ data: {"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputT
 HTTP 200
 ```
 
-回复文本以 `agent_message_chunk` 通知的形式出现在 `acp-stream.log` 里（实测）：
+回复文本以 `agent_message_chunk` 通知的形式出现在 `acp-stream.log` 里：
 
 ```text
 data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"2110210830792859648","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"我是"}}}}
@@ -693,7 +732,7 @@ acp_post -d "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"se
 wait $PROMPT_PID
 ```
 
-实测 `session/cancel` 返回 `HTTP 202`，随后 `id` 为 3 的结果是：
+`session/cancel` 返回 `HTTP 202`，随后 `id` 为 3 的结果是：
 
 ```text
 data: {"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}
@@ -711,4 +750,38 @@ curl -sS -X DELETE "$ACP_URL" \
 kill $GET_PID
 ```
 
-实测返回 `HTTP 204`。会话和沙箱仍然存在，下次从第 1 步开始即可继续对话。
+返回 `HTTP 204`。会话和沙箱仍然存在，下次从第 1 步开始即可继续对话。
+
+---
+
+## 9. 示例代码
+
+[`example/react-chat/server-direct/`](../example/react-chat/server-direct/) 是按本文实现的服务端代码示例（Node.js / TypeScript），
+不用 SDK，由服务端直接向控制面和 ACP 接入点发 HTTP 请求。它是网页对话示例
+[`react-chat`](../example/react-chat/README.md) 的一种后端，页面上可以选择云 API 或 OpenAPI 接入方式。
+
+在 `example/react-chat` 目录里启动（需要 Node ≥ 20.19）：
+
+```bash
+./start.sh direct
+```
+
+打开 <http://127.0.0.1:5173>，在顶部选择接入方式、填写凭证后点「连接」。启动时加上 `DIRECT_DEBUG=1`
+可以看到建连、重连、忽略的通知等调试日志（不含对话内容）：
+
+```bash
+DIRECT_DEBUG=1 npm run dev:direct
+```
+
+本文各节对应的代码：
+
+| 本文章节 | 文件 | 内容 |
+|------|------|------|
+| §2.1 ~ §2.3 | [`capi.ts`](../example/react-chat/server-direct/capi.ts) | 云 API 调用，TC3 签名由腾讯云官方通用客户端 `tencentcloud-sdk-nodejs-common` 完成 |
+| §2.4 | [`openapi.ts`](../example/react-chat/server-direct/openapi.ts) | OpenAPI 调用：路由、鉴权头、响应解析、键名转换 |
+| §2 | [`control-plane.ts`](../example/react-chat/server-direct/control-plane.ts) | 两种接入方式共用的控制面操作 |
+| §2.3 | [`token.ts`](../example/react-chat/server-direct/token.ts) | token 缓存、提前刷新、并发合并、401 时作废 |
+| §2.2、§3 | [`acp.ts`](../example/react-chat/server-direct/acp.ts) | 选择接入点、GET / POST / DELETE、SSE 解析（`eventsource-parser`）、按 `id` 分发消息、心跳与断线重连 |
+| §4、§5 | [`session.ts`](../example/react-chat/server-direct/session.ts) | `initialize`、`session/load`、`session/prompt`、`session/cancel`、拒绝原因、链路追踪、Agent 反向请求 |
+| §4.8.1 | [`question.ts`](../example/react-chat/server-direct/question.ts) | `_codebuddy.ai/question` 的整理与回复，以及提问请求丢失时按 `tool_call` 作答 |
+| — | [`api.ts`](../example/react-chat/server-direct/api.ts) | 页面调用的 `/api` 接口，把 `session/update` 转成页面事件 |
