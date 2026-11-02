@@ -8,6 +8,7 @@ React 示例，见 [`react-chat/`](react-chat/README.md)。
 | `node/` | `main.mjs` + `package.json` |
 | `python/` | `main.py` + `requirements.txt` |
 | `react-chat/` | 网页对话示例（Vite + React） |
+| `agent-url/` | 已有 Agent 访问地址的直连接入（Node.js），不使用 SDK；控制面分云 API（`demo_capi.mjs`）与 OpenAPI（`demo_openapi.mjs`）两版，接入文档见 [`../agent-url/`](../agent-url/README.md) |
 
 ## 跑起来
 
