@@ -4,7 +4,9 @@ version = "1.0.0"
 description = "腾讯云托管 Agent SDK —— React 对话示例的 Python 服务端"
 requires-python = ">=3.10"
 dependencies = [
-    "managed-agent-sdk==0.0.5",
+    "managed-agent-sdk==0.0.7",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "httpx>=0.27",
+    "tencentcloud-sdk-python-common>=3.0.1300",
 ]

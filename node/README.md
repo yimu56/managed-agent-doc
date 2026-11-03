@@ -945,6 +945,7 @@ console.log(`${turns.length} 轮，共 ${total} tokens`);
 | `opts.onChunk` | `(n: SessionNotification) => void` | 流式增量回调 |
 | `opts.signal` | `AbortSignal` | abort 时向服务端发取消，Promise 以 `name === 'AbortError'` 的 `Error` reject（非导出类，用 `name` 判别而不是 `instanceof`） |
 | `opts.onQuestion` | `(req: QuestionRequest, signal: AbortSignal) => Promise<QuestionAnswer>` | Agent 向用户提问时触发，返回用户的回答，见[下节](#向用户提问) |
+| `opts.onArtifact` | `(artifact: ArtifactNotice) => void` | Agent 产出的文件登记完成时触发（`_codebuddy.ai/artifact` 通知），见[下节](#会话产物) |
 | `opts.traceId` | `string` | 本轮 trace id（32 位小写 hex，非全 0）；不传时 SDK 自生成，格式不合法抛 `ValidationError` |
 | `opts.telemetry` | `TurnTelemetryOpts` | 本轮上报上下文，见 [§12 上报](#上报) |
 | `opts.mcpKey` | `Record<string, unknown>` | 连接器的动态 API Key，见[下节](#连接器动态-api-key) |
@@ -1038,6 +1039,33 @@ const res = await session.prompt('帮我规划一个项目', {
 - 回调 reject，或返回的回答不合法（`answers` 里有不存在的键、值类型不对、单选题给了多个值），
   SDK 向服务端发取消，`prompt()` 以该错误 reject（回答不合法时是 `ValidationError`）。
 - 网络短暂中断时 SDK 仍能收到提问，同一次提问只调用一次 `onQuestion`。
+
+### 会话产物
+
+Agent 在沙箱里输出文件（如 `PresentFiles` 工具展示的文件）并完成登记后，服务端下发
+`_codebuddy.ai/artifact` 通知。SDK 把它整理后交给 `opts.onArtifact`，携带登记后的
+`artifactId`——下载时用它调控制面 `DescribeSessionArtifactDownloadUrl` 换短期有效的
+预签名地址（该接口尚未封装进 SDK，需自行调用）。
+
+**`ArtifactNotice`**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `artifactId` | `string` | 登记后的物料 ID（UUIDv7） |
+| `fileName` | `string` | 文件名（含扩展名） |
+| `size` | `number \| undefined` | 文件字节数，可能缺失 |
+
+```ts
+const res = await session.prompt('把结论整理成文档发我', {
+    onArtifact: (artifact) => {
+        console.log(`产物就绪：${artifact.fileName}（${artifact.artifactId}）`);
+    },
+});
+```
+
+- 历史回放帧（`session/load` 后全量回放）与残缺帧不会触发回调。
+- 回调抛错只记日志，不影响本轮；本轮结束后收到的通知被丢弃。
+- 没传 `onArtifact` 时通知被忽略。
 
 ### 多模态输入
 

@@ -469,6 +469,47 @@ Acp-Connection-Id: lc1.MTEu...
 还会推送 `session/endTurn` 通知，方法名不带 `_`，也不在 ACP 规范里。
 这些通知不需要时直接忽略，不要对它们回复错误。
 
+#### 4.5.1 `_codebuddy.ai/artifact`
+
+Agent 在沙箱里输出文件（如 `PresentFiles` 工具展示的文件）并完成登记后，服务端经 SSE 流
+下发这条产物通知（没有 `id`，不需要应答）：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "_codebuddy.ai/artifact",
+  "params": {
+    "sessionId": "2109950430113337344",
+    "event": "created",
+    "artifact": {
+      "type": "media",
+      "uri": "agent:///workspace/outputs/报告.md",
+      "name": "报告.md",
+      "artifactId": "0192f3a4-7b8c-7d9e-8f01-000000000001",
+      "size": 2048,
+      "persistStatus": "READY",
+      "sourceTool": "PresentFiles"
+    }
+  }
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `artifact.artifactId` | 登记后的物料 ID（UUIDv7）。下载时调控制面 `DescribeSessionArtifactDownloadUrl`（云 API；OpenAPI 为 `POST /artifacts/{ArtifactId}/download-url`）换短期有效的预签名地址 |
+| `artifact.name` / `artifact.size` | 文件名与大小（字节），`size` 可能缺失 |
+| `artifact.persistStatus` | 处理状态。文件可能还在处理中，这时换下载地址会返回业务错误码 `ArtifactNotReady`（处理后失败是 `ArtifactUnavailable`） |
+
+处理要点：
+
+- 历史回放帧带 `_meta["codebuddy.ai"].mode = "history"`，属于历史轮次，不要挂到当前轮次。
+- 字段残缺（缺 `artifact`、`name` 与 `artifactId` 都为空）的帧直接忽略，不影响对话。
+- 没有 `artifactId` 的帧无法下载，展示意义不大，可以忽略。
+- 历史轮次的产物不要从事件日志读：`DescribeMessageEventList` 目前不下发 `ARTIFACT`
+  事件，按该类型过滤会被拒绝（`InvalidParameter.TracingRequest`）。产物登记的权威来源是
+  `DescribeSessionArtifactList`（按 SessionId 查，带 `CreatedTime` 登记时间），按登记时间
+  挂回所在轮次。
+
 ### 4.6 `session/cancel`
 
 取消进行中的一轮对话。这是一条通知，没有 `id`：
@@ -784,4 +825,5 @@ DIRECT_DEBUG=1 npm run dev:direct
 | §2.2、§3 | [`acp.ts`](../example/react-chat/server-direct/acp.ts) | 选择接入点、GET / POST / DELETE、SSE 解析（`eventsource-parser`）、按 `id` 分发消息、心跳与断线重连 |
 | §4、§5 | [`session.ts`](../example/react-chat/server-direct/session.ts) | `initialize`、`session/load`、`session/prompt`、`session/cancel`、拒绝原因、链路追踪、Agent 反向请求 |
 | §4.8.1 | [`question.ts`](../example/react-chat/server-direct/question.ts) | `_codebuddy.ai/question` 的整理与回复，以及提问请求丢失时按 `tool_call` 作答 |
+| §4.5.1 | [`artifact.ts`](../example/react-chat/server-direct/artifact.ts) | `_codebuddy.ai/artifact` 产物通知的解析 |
 | — | [`api.ts`](../example/react-chat/server-direct/api.ts) | 页面调用的 `/api` 接口，把 `session/update` 转成页面事件 |

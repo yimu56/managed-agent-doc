@@ -1,5 +1,5 @@
 /** 页面调用本地 /api 的封装。凭证只存在 sessionStorage，关掉标签页即清除。 */
-import type { StreamEvent } from './types';
+import type { ArtifactInfo, StreamEvent } from './types';
 
 export type Backend = 'capi' | 'openapi';
 
@@ -124,4 +124,35 @@ export async function streamPrompt(
             }
         }
     }
+}
+
+/** 产物下载地址的出参：预签名 URL 短期有效，服务端可能附带规范文件名 */
+interface ArtifactDownload {
+    url: string;
+    fileName?: string;
+}
+
+/** 换取产物的预签名下载地址。地址短期有效，点击下载时实时换取 */
+export function artifactDownloadUrl(
+    sessionId: string,
+    artifactId: string,
+): Promise<ArtifactDownload> {
+    return api<ArtifactDownload>(
+        `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/download-url`,
+    );
+}
+
+/**
+ * 下载一个产物：换预签名地址后在当前页经隐藏 `<a download>` 触发浏览器下载。
+ * 地址本身是附件下载（响应带 Content-Disposition），跨域也能保存文件。
+ */
+export async function downloadArtifact(sessionId: string, artifact: ArtifactInfo): Promise<void> {
+    const { url, fileName } = await artifactDownloadUrl(sessionId, artifact.artifactId);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName || artifact.fileName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
 }

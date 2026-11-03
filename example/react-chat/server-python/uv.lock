@@ -313,14 +313,18 @@ version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "managed-agent-sdk" },
+    { name = "tencentcloud-sdk-python-common" },
     { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "managed-agent-sdk", specifier = "==0.0.5" },
+    { name = "tencentcloud-sdk-python-common", specifier = ">=3.0.1300" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 

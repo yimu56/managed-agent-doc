@@ -161,4 +161,70 @@ export class ControlPlane {
             expiresIn: typeof raw.ExpiresIn === 'number' ? raw.ExpiresIn : undefined,
         };
     }
+
+    /**
+     * 换取会话产物的预签名下载地址（短期有效，附件下载）。
+     * 已知的业务错误码转成给页面看的文案：PENDING 返回 ArtifactNotReady（稍后可重试）、
+     * FAILED 返回 ArtifactUnavailable。
+     */
+    async artifactDownloadUrl(
+        artifactId: string,
+    ): Promise<{ url: string; fileName?: string; requestId?: string }> {
+        const action = 'DescribeSessionArtifactDownloadUrl';
+        try {
+            const raw = await this._transport.call(action, { ArtifactId: artifactId });
+            return {
+                url: requireString(action, raw, 'DownloadUrl'),
+                fileName: typeof raw.FileName === 'string' ? raw.FileName : undefined,
+                requestId: requestIdOf(raw),
+            };
+        } catch (err) {
+            throw toFriendlyArtifactError(err);
+        }
+    }
+
+    /**
+     * 查询会话已登记的产物（最近 100 条，服务端按登记时间倒序）。
+     * 事件日志不下发 ARTIFACT 事件，产物登记的权威来源就是这个接口。
+     */
+    async artifactList(sessionId: string): Promise<ArtifactRecord[]> {
+        const raw = await this._transport.call('DescribeSessionArtifactList', {
+            SessionId: sessionId,
+            Offset: 0,
+            Limit: 100,
+        });
+        const set = raw.ArtifactSet;
+        return Array.isArray(set) ? (set as ArtifactRecord[]) : [];
+    }
+}
+
+/** 产物登记记录（`DescribeSessionArtifactList` 出参，字段与控制台产物管理页一致） */
+export interface ArtifactRecord {
+    ArtifactId: string;
+    /** 文件名（含扩展名） */
+    FileName?: string;
+    /** 文件沙箱内路径 */
+    FilePath?: string;
+    /** 文件字节数 */
+    FileSizeBytes?: number;
+    /** 处理状态：PENDING（处理中）/ READY（已就绪）/ FAILED（失败） */
+    Status?: string;
+    /** 登记时间（RFC3339 UTC） */
+    CreatedTime?: string;
+}
+
+/** DescribeSessionArtifactDownloadUrl 的已知业务错误码 → 页面文案（按错误码末段匹配） */
+const ARTIFACT_ERROR_TEXTS: Record<string, string> = {
+    ArtifactNotReady: '文件处理中，请稍后重试',
+    ArtifactUnavailable: '文件处理失败，无法下载',
+};
+
+function toFriendlyArtifactError(err: unknown): unknown {
+    if (err instanceof ApiError && err.code) {
+        const text = ARTIFACT_ERROR_TEXTS[err.code.split('.').pop() ?? ''];
+        if (text) {
+            return new ApiError(err.status, text, err.requestId, err.code);
+        }
+    }
+    return err;
 }

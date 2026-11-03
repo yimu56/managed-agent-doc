@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@tencent-ai/managed-agent-sdk": "^0.0.5",
+    "@tencent-ai/managed-agent-sdk": "^0.0.7",
     "eventsource-parser": "^4.1.3",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",

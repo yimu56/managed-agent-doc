@@ -42,11 +42,24 @@ export type QuestionReply =
     | { type: 'submit'; answers: Record<string, string | string[]> }
     | { type: 'skip' };
 
+/**
+ * 会话产物：Agent 在沙箱里输出并登记的文件（如 PresentFiles 展示的文件）。
+ * 点击卡片时用 `artifactId` 向服务端换一个短期有效的预签名下载地址。
+ */
+export interface ArtifactInfo {
+    /** 登记后的物料 ID（UUIDv7） */
+    artifactId: string;
+    fileName: string;
+    /** 文件大小（字节），可能缺失 */
+    size?: number;
+}
+
 /** 一条助手消息由多个片段按到达顺序组成 */
 export type Part =
     | { kind: 'text'; text: string }
     | { kind: 'thought'; text: string }
-    | ({ kind: 'tool' } & ToolInfo);
+    | ({ kind: 'tool' } & ToolInfo)
+    | ({ kind: 'artifact' } & ArtifactInfo);
 
 export interface ChatMessage {
     role: 'user' | 'assistant';
@@ -89,6 +102,8 @@ export type StreamEvent =
     | { type: 'thought'; text: string }
     /** 工具调用开始或状态变化；更新时只带变化的字段 */
     | ({ type: 'tool' } & ToolInfo)
+    /** 会话产物登记完成，挂成本轮消息里的产物卡片 */
+    | ({ type: 'artifact' } & ArtifactInfo)
     /** 收到 usage_update 通知：一轮里可能有多次，每次是最新值 */
     | ({ type: 'usage' } & Usage)
     /** Agent 向用户提问，挂到 toolCallId 对应的工具调用上 */
@@ -147,6 +162,15 @@ export function applyEvent(parts: Part[], event: StreamEvent): Part[] {
                 ? { ...p, question: undefined }
                 : p,
         );
+    }
+    if (event.type === 'artifact') {
+        // 同一个产物可能重复通知，按 artifactId 去重
+        const seen = parts.some((p) => p.kind === 'artifact' && p.artifactId === event.artifactId);
+        if (seen) {
+            return parts;
+        }
+        const { type: _, ...artifact } = event;
+        return [...parts, { kind: 'artifact', ...artifact }];
     }
     return parts;
 }

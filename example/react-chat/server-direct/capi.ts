@@ -22,7 +22,7 @@ function toApiError(action: string, err: unknown): ApiError {
         // 没有错误码：请求没有到达服务端或没有收到响应
         return new ApiError(502, `云 API ${action} 请求失败：${message}`, requestId);
     }
-    return new ApiError(statusOfCode(code), `${message}（${code}）`, requestId);
+    return new ApiError(statusOfCode(code), `${message}（${code}）`, requestId, code);
 }
 
 export class CapiTransport implements ControlPlaneTransport {

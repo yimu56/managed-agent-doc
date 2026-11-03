@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import type { TurnInfo, Usage } from '../src/types.ts';
 import { AcpConnection, acpUrl, type Log } from './acp.ts';
+import { ARTIFACT_METHOD, type ArtifactNotice, parseArtifactNotification } from './artifact.ts';
 import type { ControlPlane } from './control-plane.ts';
 import { AbortError, AcpProtocolError, RpcError } from './errors.ts';
 import {
@@ -38,6 +39,8 @@ export interface PromptOpts {
     /** 中止时向服务端发 `session/cancel`，本轮以 `AbortError` 结束，连接随之关闭 */
     signal: AbortSignal;
     onUpdate: (params: SessionUpdateParams) => void;
+    /** 产物登记完成（`_codebuddy.ai/artifact` 通知），挂成本轮消息的产物卡片 */
+    onArtifact: (notice: ArtifactNotice) => void;
     /** 向页面提问；`signal` 在本轮结束或被停止时中止 */
     onQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionAnswer>;
 }
@@ -169,6 +172,11 @@ class Turn {
     onUpdate(params: SessionUpdateParams): void {
         this._watchQuestionTool(params);
         this._opts.onUpdate(params);
+    }
+
+    /** 产物登记完成：交给页面挂卡片 */
+    onArtifact(notice: ArtifactNotice): void {
+        this._opts.onArtifact(notice);
     }
 
     /** 回答 `_codebuddy.ai/question` 请求 */
@@ -374,6 +382,14 @@ export class ChatSession {
     }
 
     private _onNotification(method: string, params: Record<string, unknown>): void {
+        if (method === ARTIFACT_METHOD) {
+            // 历史回放与残缺帧解析为 undefined，静默忽略；产物只在所属轮次进行中才有意义
+            const notice = parseArtifactNotification(params);
+            if (notice) {
+                this._turn?.onArtifact(notice);
+            }
+            return;
+        }
         if (method !== 'session/update') {
             // session/endTurn、_codebuddy.ai/* 等扩展通知
             this._deps.log('debug', `ignore notification ${method}`);

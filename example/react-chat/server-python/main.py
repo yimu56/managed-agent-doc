@@ -7,11 +7,15 @@ import asyncio
 import json
 import time
 import uuid
+from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from managed_agent_sdk import (
+    ArtifactNotice,
     AuthError,
     CapiOpts,
     ClientOpts,
@@ -26,6 +30,13 @@ from managed_agent_sdk import (
     QuestionRequest,
     Session,
 )
+from tencentcloud.common import credential as tc_credential
+from tencentcloud.common.common_client import CommonClient
+from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
+    TencentCloudSDKException,
+)
+from tencentcloud.common.profile.client_profile import ClientProfile
+from tencentcloud.common.profile.http_profile import HttpProfile
 
 app = FastAPI()
 
@@ -50,9 +61,10 @@ class PendingAnswer:
 class ClientEntry:
     """同一组凭证的客户端：会话对象带着数据面连接，缓存复用避免每轮重新建连。"""
 
-    def __init__(self, secret: str, client: ManagedAgentClient) -> None:
+    def __init__(self, secret: str, client: ManagedAgentClient, artifact_api: "ArtifactApi") -> None:
         self.secret = secret
         self.client = client
+        self.artifact_api = artifact_api
         self.sessions: dict[str, asyncio.Future[Session]] = {}
         # 按 requestId 登记的待答提问，只能由同一组凭证作答
         self.questions: dict[str, PendingAnswer] = {}
@@ -74,12 +86,14 @@ def entry_for(request: Request) -> ClientEntry:
         client = ManagedAgentClient(
             ClientOpts(openapi=OpenApiOpts(enterprise_id=enterprise_id, api_key=api_key))
         )
+        artifact_api = ArtifactApi(openapi=(enterprise_id, api_key))
     elif secret_id and secret_key:
         cache_key = f"capi:{secret_id}"
         secret = secret_key
         client = ManagedAgentClient(
             ClientOpts(capi=CapiOpts(credentials=Credentials(secret_id=secret_id, secret_key=secret_key)))
         )
+        artifact_api = ArtifactApi(capi=(secret_id, secret_key))
     else:
         raise HttpError(
             401,
@@ -90,7 +104,7 @@ def entry_for(request: Request) -> ClientEntry:
     hit = clients.get(cache_key)
     if hit is not None and hit.secret == secret:
         return hit
-    entry = ClientEntry(secret, client)
+    entry = ClientEntry(secret, client, artifact_api)
     clients[cache_key] = entry
     return entry
 
@@ -107,6 +121,192 @@ async def get_session(entry: ClientEntry, session_id: str) -> Session:
         task.add_done_callback(_cleanup)
         entry.sessions[session_id] = task
     return await task
+
+
+# ── 产物下载地址（控制面直调） ──────────────────────────
+
+# SDK 0.0.5 没有产物下载接口，这里直接调控制面（与 server-direct 的实现一致）：
+# OpenAPI 走 REST（httpx），云 API 走腾讯云官方通用客户端（TC3 签名）。
+OPENAPI_BASE = "https://www.workbuddy.cn/v2/enterprises"
+CAPI_SERVICE = "workbuddyenterprise"
+CAPI_ENDPOINT = "workbuddyenterprise.ap-beijing.tencentcloudapi.com"
+CAPI_VERSION = "2026-07-09"
+CAPI_REGION = "ap-beijing"
+CAPI_TIMEOUT_S = 30
+
+# DescribeSessionArtifactDownloadUrl 的已知业务错误码 → 页面文案（按错误码末段匹配）
+ARTIFACT_ERROR_TEXTS = {
+    "ArtifactNotReady": "文件处理中，请稍后重试",
+    "ArtifactUnavailable": "文件处理失败，无法下载",
+}
+
+
+def _artifact_error(status: int, message: str, code: str | None = None) -> HttpError:
+    if code:
+        text = ARTIFACT_ERROR_TEXTS.get(code.split(".")[-1])
+        if text:
+            return HttpError(status, text)
+    return HttpError(status, message)
+
+
+class ArtifactApi:
+    """按页面传来的凭证直调控制面的产物接口：下载地址 + 产物登记列表。"""
+
+    def __init__(
+        self,
+        capi: tuple[str, str] | None = None,
+        openapi: tuple[str, str] | None = None,
+    ) -> None:
+        self._capi = capi
+        self._openapi = openapi
+        self._capi_client: CommonClient | None = None
+
+    async def download_url(self, artifact_id: str) -> dict[str, Any]:
+        """换取产物的预签名下载地址（短期有效，附件下载）。"""
+        if self._openapi is not None:
+            return await self._openapi_download_url(artifact_id)
+        return await asyncio.to_thread(self._capi_download_url, artifact_id)
+
+    async def artifact_list(self, session_id: str) -> list[dict[str, Any]]:
+        """会话已登记的产物（最近 100 条，登记时间倒序）。键名统一为云 API 的 PascalCase。"""
+        if self._openapi is not None:
+            return await self._openapi_artifact_list(session_id)
+        return await asyncio.to_thread(self._capi_artifact_list, session_id)
+
+    async def _openapi_artifact_list(self, session_id: str) -> list[dict[str, Any]]:
+        enterprise_id, api_key = self._openapi
+        # pt_ 开头的是幻影令牌，网关按 Bearer 置换；其余是开放平台 key
+        headers = {"Accept": "application/json"}
+        headers.update(
+            {"Authorization": f"Bearer {api_key}"}
+            if api_key.startswith("pt_")
+            else {"X-Api-Key": api_key}
+        )
+        target = (
+            f"{OPENAPI_BASE}/{enterprise_id}/managedagent"
+            f"/sessions/{quote(session_id, safe='')}/artifacts?pageSize=100"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=CAPI_TIMEOUT_S) as client:
+                res = await client.get(target, headers=headers)
+        except httpx.HTTPError as err:
+            raise HttpError(502, f"OpenAPI 请求失败：{err}") from err
+        body = _parse_openapi_body(res)
+        data = body.get("data") or {}
+        items = data.get("artifactSet")
+        # 网关出参是 camelCase，转成云 API 的 PascalCase，两条接入方式的下游代码一致
+        return [_pascal_keys(item) for item in items] if isinstance(items, list) else []
+
+    def _capi_artifact_list(self, session_id: str) -> list[dict[str, Any]]:
+        action = "DescribeSessionArtifactList"
+        client = self._capi_client_or_init()
+        try:
+            resp = client.call_json(
+                action, {"SessionId": session_id, "Offset": 0, "Limit": 100}
+            )
+        except TencentCloudSDKException as err:
+            code = err.get_code() or None
+            raise HttpError(502, f"{err.get_message() or err}（{code}）") from err
+        envelope = resp.get("Response") if isinstance(resp, dict) else None
+        data = envelope if isinstance(envelope, dict) else {}
+        items = data.get("ArtifactSet")
+        return items if isinstance(items, list) else []
+
+    async def _openapi_download_url(self, artifact_id: str) -> dict[str, Any]:
+        enterprise_id, api_key = self._openapi
+        # pt_ 开头的是幻影令牌，网关按 Bearer 置换；其余是开放平台 key
+        headers = {"Accept": "application/json"}
+        headers.update(
+            {"Authorization": f"Bearer {api_key}"}
+            if api_key.startswith("pt_")
+            else {"X-Api-Key": api_key}
+        )
+        target = (
+            f"{OPENAPI_BASE}/{enterprise_id}/managedagent"
+            f"/artifacts/{artifact_id}/download-url"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=CAPI_TIMEOUT_S) as client:
+                res = await client.post(target, json={}, headers=headers)
+        except httpx.HTTPError as err:
+            raise HttpError(502, f"OpenAPI 请求失败：{err}") from err
+        body = _parse_openapi_body(res)
+        data = body.get("data") or {}
+        url = data.get("downloadUrl")
+        if not isinstance(url, str) or not url:
+            raise HttpError(502, "DescribeSessionArtifactDownloadUrl 的出参缺少 downloadUrl")
+        return {"url": url, "fileName": data.get("fileName")}
+
+    def _capi_client_or_init(self) -> CommonClient:
+        if self._capi_client is None:
+            secret_id, secret_key = self._capi or ("", "")
+            http_profile = HttpProfile(endpoint=CAPI_ENDPOINT, req_timeout=CAPI_TIMEOUT_S)
+            self._capi_client = CommonClient(
+                CAPI_SERVICE,
+                CAPI_VERSION,
+                tc_credential.Credential(secret_id, secret_key),
+                CAPI_REGION,
+                ClientProfile(httpProfile=http_profile, language="zh-CN"),
+            )
+        return self._capi_client
+
+    def _capi_download_url(self, artifact_id: str) -> dict[str, Any]:
+        action = "DescribeSessionArtifactDownloadUrl"
+        client = self._capi_client_or_init()
+        try:
+            resp = client.call_json(action, {"ArtifactId": artifact_id})
+        except TencentCloudSDKException as err:
+            code = err.get_code() or None
+            raise _artifact_error(502, f"{err.get_message() or err}（{code}）", code) from err
+        envelope = resp.get("Response") if isinstance(resp, dict) else None
+        data = envelope if isinstance(envelope, dict) else {}
+        url = data.get("DownloadUrl")
+        if not isinstance(url, str) or not url:
+            raise HttpError(502, f"{action} 的出参缺少 DownloadUrl")
+        return {"url": url, "fileName": data.get("FileName")}
+
+
+def _pascal_keys(value: Any) -> Any:
+    """camelCase 键 → PascalCase（首字母大写），递归处理对象与数组，值不变。"""
+    if isinstance(value, list):
+        return [_pascal_keys(item) for item in value]
+    if isinstance(value, dict):
+        return {key[:1].upper() + key[1:]: _pascal_keys(item) for key, item in value.items()}
+    return value
+
+
+def _parse_openapi_body(res: httpx.Response) -> dict[str, Any]:
+    """解析 OpenAPI 的 `{code, data, msg, requestId}` 响应；网关拒绝时是其他形态。"""
+    action = "DescribeSessionArtifactDownloadUrl"
+    try:
+        body = res.json()
+    except ValueError as err:
+        raise HttpError(502, f"OpenAPI {action} 返回了非 JSON 响应（HTTP {res.status_code})") from err
+    if not isinstance(body, dict) or "code" not in body:
+        # 网关拒绝：`{"message":"invalid_format"}`（ck_ 格式不对）、
+        # `{"error_description":...,"error":"invalid_token"}`（pt_ 令牌无效）、
+        # `{"error":{"message":...}}`（key 不属于该企业）
+        gateway_text = None
+        if isinstance(body, dict):
+            if isinstance(body.get("message"), str) and body["message"]:
+                gateway_text = body["message"]
+            elif isinstance(body.get("error_description"), str):
+                gateway_text = body["error_description"]
+            elif isinstance(body.get("error"), dict) and isinstance(
+                body["error"].get("message"), str
+            ):
+                gateway_text = body["error"]["message"]
+        if gateway_text:
+            status = res.status_code if res.status_code >= 400 else 502
+            raise HttpError(status, f"OpenAPI 网关拒绝：{gateway_text}")
+        raise HttpError(502, f"OpenAPI {action} 返回了无法识别的响应（HTTP {res.status_code}）")
+    code = body.get("code")
+    if code == 0 and res.is_success:
+        return body
+    message = body.get("msg") or f"OpenAPI {action} 失败（code={code}，HTTP {res.status_code}）"
+    code_text = code if isinstance(code, str) else None
+    status = 502 if res.is_success else res.status_code
+    raise _artifact_error(status, f"{message}（{code_text}）" if code_text else message, code_text)
 
 
 # ── 接口 ────────────────────────────────────────────────
@@ -347,6 +547,15 @@ def apply_event(parts: list[dict[str, Any]], event: dict[str, Any]) -> list[dict
             else p
             for p in parts
         ]
+    if kind == "artifact":
+        # 同一个产物可能重复通知，按 artifactId 去重（与 src/types.ts 一致）
+        artifact_id = event.get("artifactId")
+        if not artifact_id or any(
+            p.get("kind") == "artifact" and p.get("artifactId") == artifact_id for p in parts
+        ):
+            return parts
+        artifact = {k: v for k, v in event.items() if k != "type" and v is not None}
+        return [*parts, {"kind": "artifact", **artifact}]
     return parts
 
 
@@ -358,6 +567,44 @@ def interrupt_running_tools(parts: list[dict[str, Any]]) -> list[dict[str, Any]]
         else p
         for p in parts
     ]
+
+
+# ── 产物（会话物料） ────────────────────────────────────
+
+
+def _file_tail(path: Any) -> str | None:
+    """文件路径的最后一段，如 `/workspace/outputs/a.md` → `a.md`。"""
+    if not isinstance(path, str) or not path:
+        return None
+    return path.rsplit("/", 1)[-1]
+
+
+def artifact_notice(record: dict[str, Any]) -> dict[str, Any] | None:
+    """一条产物登记记录 → 页面的产物事件；没有物料 ID 或已失败的不展示。"""
+    artifact_id = record.get("ArtifactId")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        return None
+    if record.get("Status") == "FAILED":
+        return None
+    notice: dict[str, Any] = {
+        "type": "artifact",
+        "artifactId": artifact_id,
+        # FileName 可能缺失，依次退回文件路径的最后一段、物料 ID
+        "fileName": record.get("FileName") or _file_tail(record.get("FilePath")) or artifact_id,
+    }
+    if record.get("FileSizeBytes") is not None:
+        notice["size"] = record["FileSizeBytes"]
+    return notice
+
+
+def _epoch_ms(value: Any) -> float | None:
+    """RFC3339 / ISO8601 时间 → epoch 毫秒；解析不了返回 None。"""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+    except ValueError:
+        return None
 
 
 @app.get("/api/sessions/{session_id}/messages")
@@ -373,13 +620,17 @@ async def list_messages(session_id: str, request: Request) -> list[dict[str, Any
         )
     events = sorted(page.items, key=lambda e: e.get("Sequence") or 0)
     out: list[dict[str, Any]] = []
+    # 每条助手消息在 out 里的下标与创建时刻（该轮首个 TOOL / ASSISTANT 事件的时间）
+    marks: list[tuple[float, int]] = []
 
-    def assistant() -> dict[str, Any]:
+    def assistant(at: Any = None) -> dict[str, Any]:
         last = out[-1] if out else None
         if last is not None and last["role"] == "assistant":
             return last
         created: dict[str, Any] = {"role": "assistant", "parts": []}
         out.append(created)
+        at_ms = _epoch_ms(at)
+        marks.append((at_ms if at_ms is not None else float("-inf"), len(out) - 1))
         return created
 
     for e in events:
@@ -400,10 +651,10 @@ async def list_messages(session_id: str, request: Request) -> list[dict[str, Any
                     usage["outputTokens"] = tokens["OutputTokens"]
                 if tokens.get("TotalTokens") is not None:
                     usage["totalTokens"] = tokens["TotalTokens"]
-                assistant()["usage"] = usage
+                assistant(e.get("OccurredAt"))["usage"] = usage
             content = message.get("Content")
             if content:
-                msg = assistant()
+                msg = assistant(e.get("OccurredAt"))
                 # 分段之间补空行，避免两段 Markdown 粘连
                 text = (
                     f"\n\n{content}"
@@ -413,7 +664,7 @@ async def list_messages(session_id: str, request: Request) -> list[dict[str, Any
                 msg["parts"] = apply_event(msg["parts"], {"type": "text", "text": text})
         elif e.get("ToolCall"):
             call = e["ToolCall"]
-            msg = assistant()
+            msg = assistant(e.get("OccurredAt"))
             described = describe_input(call.get("Input"))
             event = {
                 "type": "tool",
@@ -428,6 +679,26 @@ async def list_messages(session_id: str, request: Request) -> list[dict[str, Any
             if call.get("DurationMs") is not None:
                 event["durationMs"] = call["DurationMs"]
             msg["parts"] = apply_event(msg["parts"], event)
+    # 产物不在事件日志里（服务端不下发 ARTIFACT 事件），从产物登记表取来后按登记
+    # 时间归属：挂到登记时刻之前最近创建的助手消息上。产物登记发生在工具执行期间，
+    # 该轮的助手消息此时已创建（首个 TOOL 事件先于登记）。登记时间缺失、解析不了，
+    # 或登记早于窗口内所有助手消息（那一轮不在最近 100 条事件的展示范围里）时跳过
+    # ——挂不上准确的轮次就宁可不挂，避免产物堆到别的消息上。失败的产物不展示。
+    records = await entry.artifact_api.artifact_list(session_id)
+    for record in records:
+        notice = artifact_notice(record)
+        if notice is None:
+            continue
+        created = _epoch_ms(record.get("CreatedTime"))
+        if created is None:
+            continue
+        target = None
+        for mark in marks:
+            if mark[0] <= created:
+                target = mark
+        if target is None:
+            continue
+        out[target[1]]["parts"] = apply_event(out[target[1]]["parts"], notice)
     # 页面只在本页没有进行中的一轮时加载历史，历史里的每一轮都已结束
     return [{**m, "parts": interrupt_running_tools(m["parts"])} for m in out]
 
@@ -522,6 +793,17 @@ async def prompt(session_id: str, request: Request) -> StreamingResponse:
     async def on_question(question_request: QuestionRequest) -> QuestionAnswer:
         return await ask_page(entry, session_id, send, question_request)
 
+    def on_artifact(artifact: ArtifactNotice) -> None:
+        # 产物登记完成的通知（_codebuddy.ai/artifact）：实时挂成本轮消息的卡片
+        send(
+            {
+                "type": "artifact",
+                "artifactId": artifact.artifact_id,
+                "fileName": artifact.file_name,
+                "size": artifact.size,
+            }
+        )
+
     async def run() -> None:
         try:
             result = await session.prompt(
@@ -529,6 +811,7 @@ async def prompt(session_id: str, request: Request) -> StreamingResponse:
                 PromptOpts(
                     on_chunk=on_chunk,
                     on_question=on_question,
+                    on_artifact=on_artifact,
                     cancel_event=cancel_event,
                     # 连接器的动态 API Key，只对本轮生效，页面填了才传
                     mcp_key=mcp_key,
@@ -614,6 +897,13 @@ def _is_answers(value: Any) -> bool:
             continue
         return False
     return True
+
+
+@app.get("/api/sessions/{session_id}/artifacts/{artifact_id}/download-url")
+async def artifact_download_url(session_id: str, artifact_id: str, request: Request) -> dict[str, Any]:
+    """产物下载地址。地址短期有效，页面点击下载时实时换取；session_id 只用于路由归类。"""
+    entry = entry_for(request)
+    return await entry.artifact_api.download_url(artifact_id)
 
 
 @app.post("/api/sessions/{session_id}/cancel")

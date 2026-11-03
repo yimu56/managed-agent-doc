@@ -22,6 +22,8 @@ export class ApiError extends Error {
         readonly status: number,
         message: string,
         readonly requestId?: string,
+        /** 业务错误码（如 `FailedOperation.ArtifactNotReady`），可能缺失 */
+        readonly code?: string,
     ) {
         super(message);
         this.name = 'ApiError';

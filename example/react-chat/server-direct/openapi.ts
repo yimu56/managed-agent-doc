@@ -46,6 +46,17 @@ const ROUTES: Record<string, Route> = {
         query: { AgentId: 'agentId', SessionId: 'sessionId' },
     },
     DescribeUserAccessToken: { method: 'POST', path: '/user-access-token' },
+    // ArtifactId 走路径，其余入参（如 ExpiredSeconds）走请求体
+    DescribeSessionArtifactDownloadUrl: {
+        method: 'POST',
+        path: '/artifacts/{ArtifactId}/download-url',
+    },
+    // SessionId 走路径；服务端默认按登记时间倒序，Offset/Limit 转为 page/pageSize
+    DescribeSessionArtifactList: {
+        method: 'GET',
+        path: '/sessions/{SessionId}/artifacts',
+        paged: true,
+    },
 };
 
 interface RestRequest {
@@ -193,7 +204,7 @@ function parseResponse(action: string, res: Response, text: string): Record<stri
                 ? msg
                 : `OpenAPI ${action} 失败（code=${String(code)}，HTTP ${res.status}）`;
         if (typeof code === 'string' && code) {
-            throw new ApiError(statusOfCode(code), `${message}（${code}）`, requestId);
+            throw new ApiError(statusOfCode(code), `${message}（${code}）`, requestId, code);
         }
         throw new ApiError(pageStatus(res.status), message, requestId);
     }
@@ -203,6 +214,23 @@ function parseResponse(action: string, res: Response, text: string): Record<stri
         const message =
             typeof error.message === 'string' ? error.message : snippet(JSON.stringify(error));
         throw new ApiError(pageStatus(res.status), `OpenAPI 网关拒绝：${message}`, requestId);
+    }
+    if (isRecord(body)) {
+        // 网关拒绝的另外两种形态：`{"message":"invalid_format"}`（ck_ 格式不对）、
+        // `{"error_description":...,"error":"invalid_token"}`（pt_ 令牌无效）
+        const gatewayText =
+            typeof body.message === 'string' && body.message
+                ? body.message
+                : typeof body.error_description === 'string'
+                  ? body.error_description
+                  : undefined;
+        if (gatewayText) {
+            throw new ApiError(
+                pageStatus(res.status),
+                `OpenAPI 网关拒绝：${gatewayText}`,
+                requestId,
+            );
+        }
     }
     throw new ApiError(
         pageStatus(res.status),

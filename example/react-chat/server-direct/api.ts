@@ -158,7 +158,11 @@ async function createSession({ entry, params: [agentId] }: Ctx) {
 
 /** 切换到已有会话时加载最近 100 条历史，合并规则见 `display.ts` 的 `eventsToMessages` */
 async function listMessages({ entry, params: [sessionId] }: Ctx) {
-    return eventsToMessages(await entry.controlPlane.listRecentMessages(sessionId));
+    const [events, artifacts] = await Promise.all([
+        entry.controlPlane.listRecentMessages(sessionId),
+        entry.controlPlane.artifactList(sessionId),
+    ]);
+    return eventsToMessages(events, artifacts);
 }
 
 function num(value: unknown): number | undefined {
@@ -307,6 +311,7 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
                     send(event);
                 }
             },
+            onArtifact: (notice) => send({ type: 'artifact', ...notice }),
             onQuestion: (request, signal) => askPage(entry, sessionId, send, request, signal),
         });
         send({ type: 'done', ...result });
@@ -355,6 +360,12 @@ async function cancel({ entry, params: [sessionId] }: Ctx) {
     return { ok: true };
 }
 
+/** 产物下载地址。地址短期有效，页面点击下载时实时换取；sessionId 只用于路由归类 */
+async function artifactDownloadUrl({ entry, params: [, artifactId] }: Ctx) {
+    const { url, fileName } = await entry.controlPlane.artifactDownloadUrl(artifactId);
+    return { url, fileName };
+}
+
 // ── 路由 ────────────────────────────────────────────────
 
 const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
@@ -365,6 +376,7 @@ const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
     ['POST', /^\/sessions\/([^/]+)\/prompt$/, prompt],
     ['POST', /^\/sessions\/([^/]+)\/cancel$/, cancel],
     ['POST', /^\/sessions\/([^/]+)\/questions\/([^/]+)$/, answerQuestion],
+    ['GET', /^\/sessions\/([^/]+)\/artifacts\/([^/]+)\/download-url$/, artifactDownloadUrl],
 ];
 
 function describe(err: unknown) {

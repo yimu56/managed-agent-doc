@@ -2,6 +2,8 @@
  * 服务端共用的展示逻辑：工具调用的简述与输入输出格式化、历史消息合并。
  * 不依赖 SDK，`server/api.ts` 与 `server-direct/api.ts` 都用它。
  */
+
+import type { ArtifactRecord } from '../server-direct/control-plane.ts';
 import {
     applyEvent,
     type ChatMessage,
@@ -14,6 +16,8 @@ import {
 export interface HistoryEvent {
     Sequence?: number;
     EventType?: string;
+    /** 事件发生时间（ISO8601） */
+    OccurredAt?: string;
     Message?: {
         Content?: string;
         TokenUsage?: { InputTokens?: number; OutputTokens?: number; TotalTokens?: number };
@@ -133,17 +137,26 @@ export function outputText(raw: unknown): string | undefined {
 /**
  * 把历史事件合并成页面的消息列表。一轮回复可能分成多段 ASSISTANT 事件，中间穿插
  * TOOL 事件，这里把它们合并成一条助手消息。历史里没有思考过程。
+ *
+ * 产物不在事件日志里（服务端不下发 ARTIFACT 事件），由调用方从产物登记表
+ * （`DescribeSessionArtifactList`）取来后按登记时间传入，挂到所在轮次的助手消息上。
  */
-export function eventsToMessages(events: readonly HistoryEvent[]): ChatMessage[] {
+export function eventsToMessages(
+    events: readonly HistoryEvent[],
+    artifacts?: readonly ArtifactRecord[],
+): ChatMessage[] {
     const sorted = [...events].sort((a, b) => (a.Sequence ?? 0) - (b.Sequence ?? 0));
     const out: ChatMessage[] = [];
-    const assistant = () => {
+    /** 每条助手消息在 out 里的下标与创建时刻（该轮首个 TOOL / ASSISTANT 事件的时间） */
+    const assistantMarks: Array<{ index: number; at: number }> = [];
+    const assistant = (at?: string) => {
         const last = out.at(-1);
         if (last?.role === 'assistant') {
             return last;
         }
         const created: ChatMessage = { role: 'assistant', parts: [] };
         out.push(created);
+        assistantMarks.push({ index: out.length - 1, at: Date.parse(at ?? '') });
         return created;
     };
     for (const e of sorted) {
@@ -155,14 +168,14 @@ export function eventsToMessages(events: readonly HistoryEvent[]): ChatMessage[]
             // 只有一轮收尾的 ASSISTANT 事件带 TokenUsage，数值是整轮累计
             const tokens = e.Message?.TokenUsage;
             if (tokens) {
-                assistant().usage = {
+                assistant(e.OccurredAt).usage = {
                     inputTokens: tokens.InputTokens,
                     outputTokens: tokens.OutputTokens,
                     totalTokens: tokens.TotalTokens,
                 };
             }
             if (e.Message?.Content) {
-                const msg = assistant();
+                const msg = assistant(e.OccurredAt);
                 // 分段之间补空行，避免两段 Markdown 粘连
                 const text =
                     msg.parts.at(-1)?.kind === 'text'
@@ -172,7 +185,7 @@ export function eventsToMessages(events: readonly HistoryEvent[]): ChatMessage[]
             }
         } else if (e.ToolCall) {
             const call = e.ToolCall;
-            const msg = assistant();
+            const msg = assistant(e.OccurredAt);
             msg.parts = applyEvent(msg.parts, {
                 type: 'tool',
                 id: call.ToolCallId ?? String(e.Sequence),
@@ -183,6 +196,37 @@ export function eventsToMessages(events: readonly HistoryEvent[]): ChatMessage[]
                 durationMs: call.DurationMs,
             });
         }
+    }
+    // 产物按登记时间归属：挂到登记时刻之前最近创建的助手消息上。产物登记发生在
+    // 工具执行期间，该轮的助手消息此时已创建（首个 TOOL 事件先于登记）。登记时间
+    // 缺失、解析不了，或登记早于窗口内所有助手消息（那一轮不在最近 100 条事件的
+    // 展示范围里）时跳过——挂不上准确的轮次就宁可不挂，避免产物堆到别的消息上。
+    // 失败的产物不展示（点击只会报处理失败）。
+    for (const record of artifacts ?? []) {
+        if (!record.ArtifactId || record.Status === 'FAILED') {
+            continue;
+        }
+        const created = record.CreatedTime ? Date.parse(record.CreatedTime) : Number.NaN;
+        if (Number.isNaN(created)) {
+            continue;
+        }
+        let mark: { index: number; at: number } | undefined;
+        for (const candidate of assistantMarks) {
+            if (candidate.at <= created) {
+                mark = candidate;
+            }
+        }
+        if (!mark) {
+            continue;
+        }
+        const msg = out[mark.index];
+        msg.parts = applyEvent(msg.parts, {
+            type: 'artifact',
+            artifactId: record.ArtifactId,
+            // FileName 可能缺失，依次退回文件路径的最后一段、物料 ID
+            fileName: record.FileName ?? record.FilePath?.split('/').pop() ?? record.ArtifactId,
+            size: record.FileSizeBytes,
+        });
     }
     // 页面只在本页没有进行中的一轮时加载历史，历史里的每一轮都已结束。
     // 同一会话正在别的页面运行的情况示例不处理

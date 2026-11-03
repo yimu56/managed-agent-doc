@@ -6,12 +6,14 @@ import {
     type Backend,
     type Credentials,
     credentialsFilled,
+    downloadArtifact,
     type Item,
     loadCredentials,
     setCredentials,
     streamPrompt,
 } from './api';
 import {
+    type ArtifactInfo,
     applyEvent,
     type ChatMessage,
     interruptRunningTools,
@@ -29,6 +31,41 @@ import {
 type AnswerFn = (requestId: string, reply: QuestionReply) => Promise<void>;
 
 const fmt = (n: number) => n.toLocaleString('zh-CN');
+
+/** 文件大小：不足 1 KB 按字节显示，之后按 KB / MB */
+function formatBytes(bytes: number): string {
+    if (bytes < 1024) {
+        return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+        return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** 产物卡片：文件名 + 大小，点击换预签名地址下载 */
+function ArtifactCard({
+    artifact,
+    onDownload,
+}: {
+    artifact: ArtifactInfo;
+    onDownload: (artifact: ArtifactInfo) => void;
+}) {
+    return (
+        <button
+            type="button"
+            className="artifact"
+            onClick={() => onDownload(artifact)}
+            title="点击下载"
+        >
+            <span className="artifact-icon">⇩</span>
+            <span className="artifact-name">{artifact.fileName}</span>
+            {artifact.size !== undefined && (
+                <span className="artifact-size">{formatBytes(artifact.size)}</span>
+            )}
+        </button>
+    );
+}
 
 /** 助手气泡底部：本轮 token 消耗、上下文水位、模型、traceId。没有的字段不显示 */
 function MessageFooter({ message: m }: { message: ChatMessage }) {
@@ -229,7 +266,15 @@ function ToolDetails({ tool, status }: { tool: ToolInfo; status: ToolStatus }) {
     );
 }
 
-function MessagePart({ part, onAnswer }: { part: Part; onAnswer: AnswerFn }) {
+function MessagePart({
+    part,
+    onAnswer,
+    onArtifact,
+}: {
+    part: Part;
+    onAnswer: AnswerFn;
+    onArtifact: (artifact: ArtifactInfo) => void;
+}) {
     switch (part.kind) {
         case 'text':
             // react-markdown 默认不渲染原始 HTML，回复内容可以直接交给它
@@ -243,7 +288,50 @@ function MessagePart({ part, onAnswer }: { part: Part; onAnswer: AnswerFn }) {
             );
         case 'tool':
             return <ToolCall tool={part} onAnswer={onAnswer} />;
+        case 'artifact':
+            return <ArtifactCard artifact={part} onDownload={onArtifact} />;
     }
+}
+
+/** 产物片段的类型收窄。 */
+function isArtifactPart(part: Part): part is Part & { kind: 'artifact' } {
+    return part.kind === 'artifact';
+}
+
+/**
+ * 助手消息的内容：正文片段在上，产物卡片固定在底部（与控制台一致）。
+ *
+ * 产物帧到达时正文往往还在继续输出，若按到达顺序插在正文流里，卡片的位置会
+ * 随流式漂移；单独渲染在底部后位置稳定，历史恢复的片段顺序也因此不影响展示。
+ */
+function AssistantContent({
+    parts,
+    onAnswer,
+    onArtifact,
+}: {
+    parts: Part[];
+    onAnswer: AnswerFn;
+    onArtifact: (artifact: ArtifactInfo) => void;
+}) {
+    const body = parts.filter((p) => p.kind !== 'artifact');
+    const artifacts = parts.filter(isArtifactPart);
+    return (
+        <>
+            {body.map((p, j) => (
+                // 片段只追加不重排，用下标作 key 即可
+                // biome-ignore lint/suspicious/noArrayIndexKey: 见上
+                <MessagePart key={j} part={p} onAnswer={onAnswer} onArtifact={onArtifact} />
+            ))}
+            {artifacts.map((p) => (
+                <MessagePart
+                    key={p.artifactId}
+                    part={p}
+                    onAnswer={onAnswer}
+                    onArtifact={onArtifact}
+                />
+            ))}
+        </>
+    );
 }
 
 export function App() {
@@ -345,6 +433,7 @@ export function App() {
             event.type === 'text' ||
             event.type === 'thought' ||
             event.type === 'tool' ||
+            event.type === 'artifact' ||
             event.type === 'question' ||
             event.type === 'question_end'
         ) {
@@ -430,6 +519,16 @@ export function App() {
                 `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(requestId)}`,
                 reply,
             );
+        } catch (e) {
+            setError((e as Error).message);
+        }
+    }
+
+    /** 点击产物卡片：换预签名地址后交给浏览器下载。失败原因（如文件还在处理中）显示在顶部 */
+    async function download(artifact: ArtifactInfo) {
+        setError('');
+        try {
+            await downloadArtifact(sessionId, artifact);
         } catch (e) {
             setError((e as Error).message);
         }
@@ -567,13 +666,15 @@ export function App() {
                             // 消息只追加不重排，用下标作 key 即可
                             // biome-ignore lint/suspicious/noArrayIndexKey: 见上
                             <div key={i} className={`message ${m.role}`}>
-                                {m.role === 'user'
-                                    ? m.parts.map((p) => p.kind === 'text' && p.text)
-                                    : m.parts.map((p, j) => (
-                                          // 片段同样只追加不重排
-                                          // biome-ignore lint/suspicious/noArrayIndexKey: 见上
-                                          <MessagePart key={j} part={p} onAnswer={answer} />
-                                      ))}
+                                {m.role === 'user' ? (
+                                    m.parts.map((p) => p.kind === 'text' && p.text)
+                                ) : (
+                                    <AssistantContent
+                                        parts={m.parts}
+                                        onAnswer={answer}
+                                        onArtifact={download}
+                                    />
+                                )}
                                 {m.parts.length === 0 && busy && i === messages.length - 1 && '…'}
                                 {m.note && <div className="note">{m.note}</div>}
                                 {m.role === 'assistant' && <MessageFooter message={m} />}

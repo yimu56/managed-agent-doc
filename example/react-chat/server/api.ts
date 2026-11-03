@@ -18,6 +18,9 @@ import {
     type Session,
     type SessionNotification,
 } from '@tencent-ai/managed-agent-sdk';
+import { CapiTransport } from '../server-direct/capi.ts';
+import { ControlPlane } from '../server-direct/control-plane.ts';
+import { OpenApiTransport } from '../server-direct/openapi.ts';
 import type { StreamEvent } from '../src/types.ts';
 import { describeInput, eventsToMessages, outputText, STREAM_TOOL_STATUS } from './display.ts';
 
@@ -31,6 +34,11 @@ interface ClientEntry {
     /** 缓存命中时比对的凭证：确认请求来自同一组凭证 */
     secret: string;
     client: ManagedAgentClient;
+    /**
+     * 产物下载地址的控制面。SDK 0.0.5 没有这个接口，借用直连服务
+     * （`server-direct/`）的传输实现，云 API 与 OpenAPI 两种接入方式都支持。
+     */
+    artifactPlane: ControlPlane;
     /** 会话对象带着数据面连接，缓存起来复用，避免每轮重新建连 */
     sessions: Map<string, Promise<Session>>;
     /** 按 requestId 登记的待答提问，只能由同一组凭证作答 */
@@ -68,14 +76,17 @@ function entryFor(req: IncomingMessage): ClientEntry {
     let cacheKey: string;
     let secret: string;
     let client: ManagedAgentClient;
+    let artifactPlane: ControlPlane;
     if (enterpriseId && apiKey) {
         cacheKey = `openapi:${enterpriseId}`;
         secret = apiKey;
         client = new ManagedAgentClient({ openapi: { enterpriseId, apiKey } });
+        artifactPlane = new ControlPlane(new OpenApiTransport(enterpriseId, apiKey));
     } else if (secretId && secretKey) {
         cacheKey = `capi:${secretId}`;
         secret = secretKey;
         client = new ManagedAgentClient({ capi: { credentials: { secretId, secretKey } } });
+        artifactPlane = new ControlPlane(new CapiTransport(secretId, secretKey));
     } else {
         throw new HttpError(
             401,
@@ -90,6 +101,7 @@ function entryFor(req: IncomingMessage): ClientEntry {
     const entry: ClientEntry = {
         secret,
         client,
+        artifactPlane,
         sessions: new Map(),
         questions: new Map(),
     };
@@ -156,7 +168,9 @@ async function listMessages({ entry, params: [sessionId] }: Ctx) {
         // 只显示最近 100 条
         page = await session.messages({ limit: 100, offset: page.totalCount - 100 });
     }
-    return eventsToMessages(page.items);
+    // 产物不在事件日志里（服务端不下发 ARTIFACT 事件），从登记表取来按登记时间归属
+    const artifacts = await entry.artifactPlane.artifactList(sessionId);
+    return eventsToMessages(page.items, artifacts);
 }
 
 /**
@@ -304,6 +318,8 @@ async function prompt({ req, res, entry, params: [sessionId] }: Ctx) {
                 }
             },
             onQuestion: (request, signal) => askPage(entry, sessionId, send, request, signal),
+            // 产物登记完成的通知（_codebuddy.ai/artifact）：实时挂成本轮消息的卡片
+            onArtifact: (artifact) => send({ type: 'artifact', ...artifact }),
         });
         send({
             type: 'done',
@@ -358,6 +374,12 @@ async function cancel({ entry, params: [sessionId] }: Ctx) {
     return { ok: true };
 }
 
+/** 产物下载地址。地址短期有效，页面点击下载时实时换取；sessionId 只用于路由归类 */
+async function artifactDownloadUrl({ entry, params: [, artifactId] }: Ctx) {
+    const { url, fileName } = await entry.artifactPlane.artifactDownloadUrl(artifactId);
+    return { url, fileName };
+}
+
 // ── 路由 ────────────────────────────────────────────────
 
 const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
@@ -368,6 +390,7 @@ const routes: [string, RegExp, (ctx: Ctx) => Promise<unknown>][] = [
     ['POST', /^\/sessions\/([^/]+)\/prompt$/, prompt],
     ['POST', /^\/sessions\/([^/]+)\/cancel$/, cancel],
     ['POST', /^\/sessions\/([^/]+)\/questions\/([^/]+)$/, answerQuestion],
+    ['GET', /^\/sessions\/([^/]+)\/artifacts\/([^/]+)\/download-url$/, artifactDownloadUrl],
 ];
 
 function describe(err: unknown) {

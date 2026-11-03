@@ -316,6 +316,47 @@ button:disabled {
     margin: 4px 0;
 }
 
+/* ── 会话产物卡片 ── */
+
+/* 整卡可点：文件名 + 大小，点击换预签名地址下载 */
+.artifact {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    align-items: flex-start;
+    width: 100%;
+    max-width: 360px;
+    margin: 4px 0;
+    padding: 8px 12px;
+    text-align: left;
+    background: #f6fbff;
+}
+
+.artifact:hover {
+    border-color: #0969da;
+    background: #ddf4ff;
+}
+
+.artifact-icon {
+    color: #0969da;
+    font-size: 16px;
+    line-height: 1;
+}
+
+.artifact-name {
+    max-width: 100%;
+    overflow: hidden;
+    color: #1f2328;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.artifact-size {
+    color: #8c959f;
+    font-size: 12px;
+}
+
 /* ── AskUserQuestion 提问表单 ── */
 
 .question-form {

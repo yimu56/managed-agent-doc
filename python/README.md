@@ -869,6 +869,7 @@ print(f"{len(turns)} 轮，共 {total} tokens")
 | `opts.on_chunk` | `Callable` | 流式增量回调 |
 | `opts.cancel_event` | `asyncio.Event` | 置位时向服务端发取消 |
 | `opts.on_question` | `Callable[[QuestionRequest], Awaitable[QuestionAnswer]]` | Agent 向用户提问时触发，返回用户的回答，见[下节](#向用户提问) |
+| `opts.on_artifact` | `Callable[[ArtifactNotice], None]` | Agent 产出的文件登记完成时触发（`_codebuddy.ai/artifact` 通知），见[下节](#会话产物) |
 | `opts.trace_id` | `str \| None` | 本轮 trace id（32 位小写 hex，非全 0）；不传时 SDK 自生成，格式不合法抛 `ValidationError` |
 | `opts.telemetry` | `TurnTelemetryOpts \| None` | 本轮上报上下文，见[§ 上报](#上报) |
 | `opts.mcp_key` | `dict[str, Any] \| None` | 连接器的动态 API Key，见[下节](#连接器动态-api-key) |
@@ -984,6 +985,34 @@ res = await session.prompt("帮我规划一个项目", PromptOpts(on_question=on
   不对、单选题给了多个值），SDK 向服务端发取消，`prompt()` 抛出该异常（回答不合法时是
   `ValidationError`）。
 - 网络短暂中断时 SDK 仍能收到提问，同一次提问只调用一次 `on_question`。
+
+### 会话产物
+
+Agent 在沙箱里输出文件（如 `PresentFiles` 工具展示的文件）并完成登记后，服务端下发
+`_codebuddy.ai/artifact` 通知。SDK 把它整理后交给 `opts.on_artifact`，携带登记后的
+`artifact_id`——下载时用它调控制面 `DescribeSessionArtifactDownloadUrl` 换短期有效的
+预签名地址（该接口尚未封装进 SDK，需自行调用）。
+
+**`ArtifactNotice`**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `artifact_id` | `str` | 登记后的物料 ID（UUIDv7） |
+| `file_name` | `str` | 文件名（含扩展名） |
+| `size` | `int \| None` | 文件字节数，可能缺失 |
+
+```python
+from managed_agent_sdk import ArtifactNotice, PromptOpts
+
+def on_artifact(artifact: ArtifactNotice) -> None:
+    print(f"产物就绪：{artifact.file_name}（{artifact.artifact_id}）")
+
+res = await session.prompt("把结论整理成文档发我", PromptOpts(on_artifact=on_artifact))
+```
+
+- 历史回放帧（``session_load`` 后全量回放）与残缺帧不会触发回调。
+- 回调抛错只记日志，不影响本轮；本轮结束后收到的通知被丢弃。
+- 没传 `on_artifact` 时通知被忽略。
 
 ### 多模态输入
 
