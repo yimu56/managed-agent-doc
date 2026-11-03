@@ -4,6 +4,15 @@
 
 遵循 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.0.7] - 2026-11-03
+
+### ✨ 新增
+
+- `prompt()` 新增可选回调 `onArtifact`：Agent 在沙箱里输出的文件（如 `PresentFiles`
+  展示的文件）登记完成后触发，携带 `artifactId` / `fileName` / `size`，下载时用
+  `artifactId` 调控制面 `DescribeSessionArtifactDownloadUrl` 换短期预签名地址
+- 新增导出类型 `ArtifactNotice`
+
 ## [0.0.6] - 2026-11-03
 
 ### ✨ 新增
