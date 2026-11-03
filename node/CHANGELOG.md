@@ -8,21 +8,12 @@
 
 ### ✨ 新增
 
-- 遥测错误上报携带原始错误信息：`cloud_task_turn_complete`、`cloud_task_acp_post`、
-  `cloud_task_acp_sse_connect` 事件在失败 / 超时时新增 `error_message` 字段
-  （异常原文或服务端拒绝原因，与控制台事件表口径一致；按安全约定只进伽利略事件，
-  不进任何 OTLP span 属性）
-- `cloud_task_turn_complete` 新增 `error_source` 字段：产生错误的服务端组件
-  （如 `lamp_agent_pool`），随拒绝原因下发
-- `RefusalReason` 新增 `code` 字段：服务端业务错误码（取自拒绝原因的 `data.code`，
-  如 `500106`、`14016`）。报障定位用 `code`，分支处理仍用 `category`
+- 遥测错误上报新增 `error_message`、`error_source` 字段
+- `RefusalReason` 新增 `code` 字段：服务端业务错误码
 
 ### 🐛 修复
 
-- 遥测 `error_code` 上报失败时捕获到的原始错误（SDK 错误类名或服务端业务错误码），
-  不再做白名单归一。服务端失败可结合 `error_code`（优先业务码，如 `500106`，
-  缺省回退分类如 `rate_limit`）、`error_message` 与 `http_status_code` 区分
-  客户端与服务端问题
+- 优化遥测 `error_code` 上报，保留捕获到的原始错误
 
 ## [0.0.5] - 2026-10-24
 
