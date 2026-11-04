@@ -65,7 +65,7 @@ sequenceDiagram
 
 | 项目 | 值 |
 |---|---|
-| 地址前缀 | `https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent` |
+| 地址前缀 | SaaS：`https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent`；专享 / 私有化：`https://{租户服务域名}/v2/enterprises/{企业 ID}/managedagent`，须用该租户自己的域名，不能用主站 |
 | 鉴权 | `ck_` 开头的开放平台 key 放 `X-Api-Key: <key>`；`pt_` 开头的幻影令牌放 `Authorization: Bearer <key>` |
 | 响应 | `{"code":0,"data":{...},"msg":"","requestId":"..."}`；HTTP 2xx 且 `code` 为 `0` 时成功，`data` 的键名是 camelCase |
 
@@ -124,6 +124,9 @@ export WORKBUDDY_ENTERPRISE_ID=...
 export WORKBUDDY_API_KEY=ck_...
 node demo_openapi.mjs     # WORKBUDDY_ENDPOINT 可选，默认 https://www.workbuddy.cn
 ```
+
+> 专享 / 私有化环境必须显式传 `WORKBUDDY_ENDPOINT=https://{租户服务域名}`，默认主站只适用于 SaaS。
+> `ck_` 只在其签发环境内有效，跨环境调用会被网关拒绝。
 
 | 依赖 | 用途 |
 |---|---|

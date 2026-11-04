@@ -144,7 +144,9 @@ API Key 时，填入 JSON 对象（键名与取值由连接器决定，如 `{"ke
 | 会话产物列表（历史恢复与轮末补挂） | `DescribeSessionArtifactList` | `GET /sessions/{SessionId}/artifacts` |
 | 发送消息前建立连接 | `DescribeAgentSession` 取 `EndpointSet`，`DescribeUserAccessToken` 换取 token | `GET /agents/{AgentId}/sessions/{SessionId}`，`POST /user-access-token` |
 
-OpenAPI 的路径前缀是 `https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent`。
+OpenAPI 的路径前缀是 `{服务地址}/v2/enterprises/{企业 ID}/managedagent`。SaaS 的服务地址是
+`https://www.workbuddy.cn`；专享 / 私有化环境必须换成该租户自己的服务域名，`ck_` 只在其签发环境
+内有效，跨环境调用会被网关直接拒绝。
 会话详情的路径需要 AgentId，直连服务还不知道某个会话属于哪个 Agent 时，先用
 `GET /sessions?SessionId=…&pageSize=1` 查出来。
 

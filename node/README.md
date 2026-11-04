@@ -260,7 +260,15 @@ await client.agents.list({ offset: 40, limit: 20 }); // 正常
 |------|------|------|
 | `enterpriseId` | `string` | 企业 ID；省略则读 `WORKBUDDY_ENTERPRISE_ID` |
 | `apiKey` | `string` | API key；省略则读 `WORKBUDDY_API_KEY`。`pt_` 前缀用 `Authorization: Bearer` 头，其余（如 `ck_` 前缀）用 `X-Api-Key` 头 |
-| `endpoint` | `string` | 服务地址（含协议，不含路径），默认 `https://www.workbuddy.cn`；传入时须为 http(s) 根地址，否则构造抛出 `ValidationError` |
+| `endpoint` | `string` | 服务地址（含协议，不含路径），默认 `https://www.workbuddy.cn`（SaaS 主站）；传入时须为 http(s) 根地址，否则构造抛出 `ValidationError` |
+
+> **服务地址必须与 API key 所属环境一致。** 专享版、私有化等独立部署的租户不能沿用默认主站，需把
+> `endpoint` 设成该租户自己的服务域名（如 `https://<租户标识>.copilot-staging.qq.com`，或客户配置的
+> 自有域名）。`ck_` / `pt_` 只在其签发环境内有效，跨环境调用会被网关直接拒绝：拿专享环境的 `ck_`
+> 打 `https://www.workbuddy.cn` 返回 `401 {"message":"not_found"}`。
+>
+> 数据面（ACP）地址无需自行拼接——SDK 从 `session.info()` 的 `EndpointSet` 取，指向与 `endpoint`
+> 相同的环境。
 
 缺企业 ID 时构造抛出 `ValidationError`；缺 API key 时抛出 `AuthError`。`capi` 与 `openapi` 只能传其一，同时传入时构造抛出 `ValidationError`。
 

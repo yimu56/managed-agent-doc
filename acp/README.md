@@ -121,7 +121,7 @@ ACP 地址 = https://01M4TBXRFJXWFBET06Z82SAJM4.ma.workbuddy.cn/v1/agents/acp
 
 | 项目 | 值 |
 |------|------|
-| 地址前缀 | `https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent` |
+| 地址前缀 | SaaS：`https://www.workbuddy.cn/v2/enterprises/{企业 ID}/managedagent`；专享 / 私有化：`https://{租户服务域名}/v2/enterprises/{企业 ID}/managedagent`，须用该租户自己的域名，不能用主站（`ck_` 只在其签发环境内有效，跨环境会返回 `401 {"message":"not_found"}`） |
 | 鉴权 | `ck_` 开头的开放平台 key 放在 `X-Api-Key: <key>`；`pt_` 开头的幻影令牌放在 `Authorization: Bearer <key>` |
 | 响应 | `{"code":0,"data":{...},"msg":"","requestId":"..."}`，HTTP 2xx 且 `code` 为 `0` 时成功，`data` 的键名是 camelCase（如 `sessionId`、`endpointSet`、`accessToken`）；`code` 不为 `0` 时 `code` 是与云 API 相同的错误码字符串，`msg` 是原因 |
 
