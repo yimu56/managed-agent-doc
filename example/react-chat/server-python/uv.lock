@@ -323,14 +323,14 @@ dependencies = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "managed-agent-sdk", specifier = "==0.0.5" },
+    { name = "managed-agent-sdk", specifier = "==0.0.7" },
     { name = "tencentcloud-sdk-python-common", specifier = ">=3.0.1300" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 
 [[package]]
 name = "managed-agent-sdk"
-version = "0.0.5"
+version = "0.0.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -338,9 +338,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "tencentcloud-sdk-python-common" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3d/ab/0be2edcaf069e5ea4ff08501c6864bb82e6fb0846578acbe739fdefc1750/managed_agent_sdk-0.0.5.tar.gz", hash = "sha256:0061d1480a41e359f497b0e50fbfbbd09a99861dde9d78883e06ea1fe646d581", size = 127415, upload-time = "2026-10-24T08:53:57.613Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fb/2f/555b9f0d394a6a41f79da3dd746d49cd487690ce0945bfb897d780211d47/managed_agent_sdk-0.0.7.tar.gz", hash = "sha256:1a1781d57ffb566ee770bc4be347c808fc7fd9cc636e5ecc159294c1978da99c", size = 182770, upload-time = "2026-11-03T14:14:40.468Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/53/9aa9908e14237008f73039016353bfb664ed98e3a838dda27e508ce2a68f/managed_agent_sdk-0.0.5-py3-none-any.whl", hash = "sha256:a6eebb38b75abbd7358f4c0887581554659343b9f3fe91da9497bcca4ed04329", size = 146662, upload-time = "2026-10-24T08:53:55.986Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/bc/e10657457103688c5d0d6850d827b0e40cd3659d30c0c4f483b3e900a08f/managed_agent_sdk-0.0.7-py3-none-any.whl", hash = "sha256:c4458d18add128a31f3cc2d0ee32efaa0fa16db9dd547d3a3e68d72e2211fe36", size = 174939, upload-time = "2026-11-03T14:14:43.102Z" },
 ]
 
 [[package]]
