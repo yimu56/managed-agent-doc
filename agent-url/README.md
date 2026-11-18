@@ -75,7 +75,7 @@ sequenceDiagram
 
 ### 3.3 使用要点
 
-- **`CreateAgentSession` 非幂等**，每次调用拉起一个真实沙箱并计费。先查会话列表，
+- **`CreateAgentSession` 非幂等**，每次调用拉起一个真实沙箱并计费（沙箱计费仅云 API 链路）。先查会话列表，
   有会话就复用（demo 按 `createdTime` 取最新一个），没有再创建。
 - 会话没有销毁接口、没有空闲回收；断开 ACP 连接后沙箱仍在。
 - token 是用户级的，一个 token 可给该用户的多个会话共用，客户端缓存即可；

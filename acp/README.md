@@ -78,7 +78,7 @@ sequenceDiagram
 
 已有会话可用 `DescribeAgentSession(SessionId)` 重新取到 `EndpointSet`。
 
-> ⚠️ `CreateAgentSession` **不是幂等的**，每次调用都会拉起一个真实沙箱并产生费用。服务端没有销毁会话的接口，
+> ⚠️ `CreateAgentSession` **不是幂等的**，每次调用都会拉起一个真实沙箱并产生费用（沙箱计费仅云 API 链路）。服务端没有销毁会话的接口，
 > 也没有空闲超时回收，关闭 ACP 连接不会释放沙箱。请复用会话，不要在循环里反复创建；网络超时后重试前，
 > 先用 `DescribeAgentSessionList` 确认是否已经创建成功。
 

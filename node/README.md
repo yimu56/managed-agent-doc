@@ -205,7 +205,7 @@ await client.agents.list({ offset: 40, limit: 20 }); // 正常
 
 ### 不做自动重试
 
-请求失败**直接抛异常**。创建类接口重复调用会重复创建资源，例如重试 `agent.sessions.create()` 会重复拉起沙箱并**产生实际费用**。
+请求失败**直接抛异常**。创建类接口重复调用会重复创建资源，例如重试 `agent.sessions.create()` 会重复拉起沙箱并**产生实际费用**（沙箱计费仅在云 API 链路，即腾讯云 API 后端）。
 
 异常上的 `retryable` 仅作信息提示。
 

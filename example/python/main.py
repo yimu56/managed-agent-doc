@@ -6,7 +6,7 @@
     ① 探索平台资源（只读，零成本）
     ② 创建 Agent
     ③ 版本管理
-    ④ 建会话并对话  ← 唯一会计费的一步
+    ④ 建会话并对话  ← 唯一会计费的一步（沙箱计费仅云 API 链路）
     ⑤ 运维类接口
     ⑥ 清理
 
@@ -22,7 +22,7 @@
     pip install -r requirements.txt && python main.py
 
 ⚠️ 第 ④ 步拉起真实沙箱并消耗 token。结尾的 ``agent.delete()`` 会一并删除
-   版本与会话，但中途 Ctrl-C 会留下计费资源 —— 那时要手动删掉打印出的
+   版本与会话，但中途 Ctrl-C 会留下计费资源（云 API 链路）—— 那时要手动删掉打印出的
    AgentId。会话本身没有单独的销毁接口，只能靠删除 Agent 回收。
 """
 
@@ -184,7 +184,7 @@ async def inspect_versions(agent: Agent) -> None:
 
 
 # ════════════════════════════════════════════════════════════
-# ④ 建会话并对话 —— 这一步真实计费
+# ④ 建会话并对话 —— 这一步真实计费（沙箱计费仅云 API 链路）
 # ════════════════════════════════════════════════════════════
 
 
@@ -317,7 +317,7 @@ async def main() -> None:
             await run_conversation(agent)
             await show_maintenance(agent)
         finally:
-            # 放在 finally：上面任何一步抛错都不会留下计费资源
+            # 放在 finally：上面任何一步抛错都不会留下计费资源（云 API 链路）
             print("\n【6/6】清理")
             await agent.delete()  # 版本与会话一并删除
             print(f"  已删除 {agent.agent_id}")

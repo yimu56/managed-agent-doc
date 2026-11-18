@@ -100,7 +100,7 @@ async function main() {
     } else {
         const created = await openapi.createSession(agentId);
         sessionId = created.sessionId;
-        console.log(`新建会话: ${sessionId}（拉起沙箱，会产生费用）`);
+        console.log(`新建会话: ${sessionId}（拉起沙箱，沙箱计费仅云 API 链路）`);
         for (const ep of created.endpointSet ?? []) {
             const mark = ep.url === agentUrl ? '← 即给定访问地址' : '';
             console.log(`  接入点 ${ep.endpointType}: ${ep.url}/v1/agents/acp ${mark}`);

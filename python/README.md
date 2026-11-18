@@ -237,7 +237,7 @@ await client.agents.list(PageOpts(offset=40, limit=20))  # 正常
 
 控制面失败直接抛出异常，不做自动重试。
 
-创建类接口重复调用会重复创建资源，例如重试 `sessions.create()` 会重复拉起沙箱并产生实际费用。异常上的 `retryable` 仅作信息提示。
+创建类接口重复调用会重复创建资源，例如重试 `sessions.create()` 会重复拉起沙箱并产生实际费用（沙箱计费仅在云 API 链路，即腾讯云 API 后端）。异常上的 `retryable` 仅作信息提示。
 
 ACP 支持断线自动重连（从断开处继续接收，不重新发送 prompt）。
 

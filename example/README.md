@@ -42,11 +42,11 @@ cd python && pip install -r requirements.txt && python main.py
 
 ## ⚠️ 会产生费用
 
-第 ④ 步的 `sessions.create()` 会拉起**真实沙箱**，`prompt()` 会消耗 token。
+第 ④ 步的 `sessions.create()` 会拉起**真实沙箱**（沙箱计费仅云 API 链路），`prompt()` 会消耗 token。
 
 **服务端没有单独的会话销毁接口** —— 删除 Agent 时，它的版本与会话一并删除。示例把
 `agent.delete()` 放在 `finally` 里，中途任何一步抛错都会清理干净；但如果你
-**Ctrl-C 强制中断**，那个沙箱会留下来继续计费，需要手动删掉打印出的 AgentId：
+**Ctrl-C 强制中断**，那个沙箱会留下来继续计费（云 API 链路），需要手动删掉打印出的 AgentId：
 
 ```js
 await client.agents.get('<AgentId>').then((a) => a.delete());
@@ -72,7 +72,7 @@ await client.agents.get('<AgentId>').then((a) => a.delete());
 模型按版本生效：`agents.create` 的 `model` 写到 `default` 版本，`versions.create`
 新建的版本不继承它，所以第 ③ 步建版本时也传了 `model`。
 
-**`try/finally` 包住清理** —— 中间任何一步抛异常都会漏下计费沙箱。
+**`try/finally` 包住清理** —— 中间任何一步抛异常都会漏下计费沙箱（云 API 链路）。
 
 **处理 `stopReason !== 'end_turn'`** —— 第一次跑很可能撞上额度或权限问题。
 这时服务端会把错误信息**塞进回复正文位**（实测「429 企业尚未激活」），既不走

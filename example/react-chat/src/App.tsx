@@ -410,7 +410,7 @@ export function App() {
     }
 
     async function newSession() {
-        if (!confirm('新建会话会拉起一个沙箱并开始计费，且无法单独删除。继续？')) {
+        if (!confirm('新建会话会拉起一个沙箱并开始计费（沙箱计费仅云 API 链路），且无法单独删除。继续？')) {
             return;
         }
         setError('');

@@ -64,7 +64,7 @@ async function main() {
     } else {
         const created = await call('CreateAgentSession', { AgentId: agentId });
         sessionId = created.SessionId;
-        console.log(`新建会话: ${sessionId}（拉起沙箱，会产生费用）`);
+        console.log(`新建会话: ${sessionId}（拉起沙箱，云 API 链路产生费用）`);
         for (const ep of created.EndpointSet ?? []) {
             const mark = ep.Url === agentUrl ? '← 即给定访问地址' : '';
             console.log(`  接入点 ${ep.EndpointType}: ${ep.Url}/v1/agents/acp ${mark}`);

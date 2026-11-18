@@ -106,7 +106,7 @@ export class ControlPlane {
         return items;
     }
 
-    /** 新建会话会启动一个真实沙箱并开始计费 */
+    /** 新建会话会启动一个真实沙箱并开始计费（沙箱计费仅云 API 链路） */
     async createSession(agentId: string): Promise<string> {
         const raw = await this._transport.call(
             'CreateAgentSession',

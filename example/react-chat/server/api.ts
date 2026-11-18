@@ -151,7 +151,7 @@ async function listSessions({ entry, params: [agentId] }: Ctx) {
         .map((s) => ({ id: s.SessionId, name: s.SessionName || s.CreatedTime || s.SessionId }));
 }
 
-/** 新对话：会拉起一个真实沙箱并开始计费，服务端没有单独删除会话的接口 */
+/** 新对话：会拉起一个真实沙箱并开始计费（沙箱计费仅云 API 链路），服务端没有单独删除会话的接口 */
 async function createSession({ entry, params: [agentId] }: Ctx) {
     const agent = await entry.client.agents.get(agentId);
     const session = await agent.sessions.create();
