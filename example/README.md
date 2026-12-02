@@ -5,7 +5,9 @@ React 示例，见 [`react-chat/`](react-chat/README.md)。
 
 | 目录 | 内容 |
 |------|------|
-| `node/` | `main.mjs` + `package.json` |
+| `quickstart/` | 最小可用示例：复用 Agent 与会话、流式对话、结构化取用量与拒绝原因，接入自有业务的模板起点 |
+| `quickstart-go/` | 同上，Go 版：零第三方依赖，只用标准库直接实现 ACP 协议，`CGO_ENABLED=0` 可直接编译 |
+| `node/` | `main.mjs` + `package.json`，覆盖约 30 个 API 调用点的完整链路 |
 | `python/` | `main.py` + `requirements.txt` |
 | `react-chat/` | 网页对话示例（Vite + React） |
 | `agent-url/` | 已有 Agent 访问地址的直连接入（Node.js），不使用 SDK；控制面分云 API（`demo_capi.mjs`）与 OpenAPI（`demo_openapi.mjs`）两版，接入文档见 [`../agent-url/`](../agent-url/README.md) |
@@ -45,7 +47,7 @@ cd python && pip install -r requirements.txt && python main.py
 第 ④ 步的 `sessions.create()` 会拉起**真实沙箱**（沙箱计费仅云 API 链路），`prompt()` 会消耗 token。
 
 **服务端没有单独的会话销毁接口** —— 删除 Agent 时，它的版本与会话一并删除。示例把
-`agent.delete()` 放在 `finally` 里，中途任何一步抛错都会清理干净；但如果你
+`agent.delete()` 放在 `finally` 里，中途任何一步抛错都会清理干净；但若
 **Ctrl-C 强制中断**，那个沙箱会留下来继续计费（云 API 链路），需要手动删掉打印出的 AgentId：
 
 ```js

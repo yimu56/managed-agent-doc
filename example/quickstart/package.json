@@ -1,0 +1,21 @@
+{
+  "name": "managed-agent-quickstart",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Managed Agent SDK 最小可用示例：复用 Agent 与会话、流式对话、结构化取用量与拒绝原因",
+  "type": "module",
+  "scripts": {
+    "start": "node demo.mjs",
+    "typecheck": "tsc -p jsconfig.json"
+  },
+  "dependencies": {
+    "@tencent-ai/managed-agent-sdk": "~0.0.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

@@ -1,0 +1,24 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+
+# 环境变量：各示例目录下的 .env 存的是真实凭证，只提交 .env.example
+.env
+.env.local
+
+# 示例编译出的二进制（用路径限定，避免把同名目录一起忽略）
+/example/quickstart-go/quickstart-go
+/example/quickstart-go/quickstart-go.exe
+*.exe
+
+# 日志与临时文件
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

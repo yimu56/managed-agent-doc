@@ -1,0 +1,6 @@
+# 二进制产物
+quickstart-go
+quickstart-go.exe
+
+# 凭证文件
+.env
