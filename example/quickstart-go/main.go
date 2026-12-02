@@ -256,16 +256,59 @@ func statusOfCode(code string) int {
 // ── 控制面出参（只需要其中几个字段，其余忽略） ──────────────────────────
 
 type endpointItem struct {
-	EndpointType string `json:"endpointType"`
-	URL          string `json:"url"`
+	EndpointType  string `json:"EndpointType"`
+	EndpointType2 string `json:"endpointType"`
+	URL           string `json:"Url"`
+	URL2          string `json:"url"`
 }
 
+func (e *endpointItem) norm() {
+	if e.EndpointType == "" {
+		e.EndpointType = e.EndpointType2
+	}
+	if e.URL == "" {
+		e.URL = e.URL2
+	}
+}
+
+// sessionInfo 同时兼容两种命名：控制面出参是 PascalCase，但个别接口（如
+// CreateAgentSession 的返回）也可能给 camelCase。json 包按字段顺序匹配第一个
+// 存在的 tag，所以两种都写上，避免因为一个名字猜错就读出零值。
 type sessionInfo struct {
-	SessionID   string         `json:"sessionId"`
-	AgentID     string         `json:"agentId"`
-	Status      string         `json:"status"`
-	Source      string         `json:"source"`
-	EndpointSet []endpointItem `json:"endpointSet"`
+	SessionID    string         `json:"SessionId"`
+	SessionID2   string         `json:"sessionId"`
+	AgentID      string         `json:"AgentId"`
+	AgentID2     string         `json:"agentId"`
+	Status       string         `json:"Status"`
+	Status2      string         `json:"status"`
+	Source       string         `json:"Source"`
+	Source2      string         `json:"source"`
+	Name         string         `json:"sessionName"`
+	Name2        string         `json:"SessionName"`
+	EndpointSet  []endpointItem `json:"EndpointSet"`
+	EndpointSet2 []endpointItem `json:"endpointSet"`
+}
+
+// norm 把两种命名收敛到一套：谁有值用谁。
+func (s *sessionInfo) norm() {
+	if s.SessionID == "" {
+		s.SessionID = s.SessionID2
+	}
+	if s.AgentID == "" {
+		s.AgentID = s.AgentID2
+	}
+	if s.Status == "" {
+		s.Status = s.Status2
+	}
+	if s.Source == "" {
+		s.Source = s.Source2
+	}
+	if s.Name == "" {
+		s.Name = s.Name2
+	}
+	if len(s.EndpointSet) == 0 {
+		s.EndpointSet = s.EndpointSet2
+	}
 }
 
 type tokenGrant struct {
@@ -1288,7 +1331,20 @@ func loadConfig() (*config, error) {
 		}
 	}
 
-	c.Prompt = strings.Join(os.Args[1:], " ")
+	// --raw / --list-only 之类的调试开关要先摘掉，免得被当成 prompt 内容
+	args := make([]string, 0, len(os.Args)-1)
+	for _, a := range os.Args[1:] {
+		switch a {
+		case "--raw", "-raw":
+			debugRaw = true
+		case "--list":
+			listOnly = true
+		default:
+			args = append(args, a)
+		}
+	}
+
+	c.Prompt = strings.Join(args, " ")
 	if c.Prompt == "" {
 		c.Prompt = "用一句话介绍你自己"
 	}
@@ -1304,6 +1360,13 @@ func loadConfig() (*config, error) {
 }
 
 // ── 主流程 ──────────────────────────────────────────────────────────────
+
+// 调试开关：--raw 打印控制面原始 JSON，--list 只列会话不进入对话。
+var (
+	debugRaw             = false
+	listOnly             = false
+	errListOnlyNoSession = errors.New("只列模式：没有可复用的会话")
+)
 
 func main() {
 	loadDotEnv()
@@ -1329,10 +1392,17 @@ func run(ctx context.Context, cfg *config) error {
 
 	// ① 会话：有 SESSION_ID 就直接取，否则找可复用的，最后才新建
 	sess, err := resolveSession(ctx, cp, cfg.AgentID, cfg.SessionID)
+	if errors.Is(err, errListOnlyNoSession) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\n【1/4】会话 %s（%s，来源 %s）\n", sess.SessionID, sess.Status, sess.Source)
+	if listOnly {
+		fmt.Printf("\n【--list】只列会话，不建新会话、不进入对话。共列出上表。\n")
+		return nil
+	}
+	fmt.Printf("\n【1/4】会话 %s（%s，来源 %s）\n", sess.SessionID, orEmpty(sess.Status), orEmpty(sess.Source))
 
 	if len(sess.EndpointSet) == 0 {
 		return fmt.Errorf("会话 %s 没有 EndpointSet，无法定位 ACP 接入点", sess.SessionID)
@@ -1510,65 +1580,171 @@ func printTurnStats(res *turnResult) {
 // resolveSession 拿一个可复用的会话。
 //
 // CreateAgentSession 不是幂等的，每次调用都拉起一个真实沙箱并计费，
-// 而且服务端没有销毁接口、没有空闲回收。所以删掉条件要尽量收紧：
-// 先按 SESSION_ID 取，再找已有的 IDLE/ACTIVE 会话，都没有才新建。
+// 而且服务端没有销毁接口、没有空闲回收。所以复用条件要尽量收紧：
+//
+//	① 指定了 SESSION_ID → 直接取详情
+//	② 否则列会话（只挑 IDLE/ACTIVE 的候选）→ 逐个取详情，第一个拿到端点的复用
+//	③ 都没有才新建
+//
+// 关键点：DescribeAgentSessionList 返回的会话对象里【没有 EndpointSet】，
+// 只有 SessionId/Status/Source/SessionName 这些列表字段。所以不能像最初那样
+// 用 len(EndpointSet) > 0 过滤列表，那样永远筛不出东西、每次都新建。
+// 端点必须靠 DescribeAgentSession 逐个补。
 func resolveSession(ctx context.Context, cp *controlPlane, agentID, sessionID string) (*sessionInfo, error) {
 	if sessionID != "" {
-		path := fmt.Sprintf("/agents/%s/sessions/%s", url.PathEscape(agentID), url.PathEscape(sessionID))
-		data, err := cp.call(ctx, "DescribeAgentSession", http.MethodGet, path, nil)
+		s, err := describeSession(ctx, cp, agentID, sessionID)
 		if err != nil {
 			return nil, err
 		}
-		var s sessionInfo
-		if err := json.Unmarshal(data, &s); err != nil {
-			return nil, fmt.Errorf("解析会话信息失败：%w", err)
-		}
-		return &s, nil
+		fmt.Printf("\n【0/4】使用指定会话 %s（%s）\n", s.SessionID, orEmpty(s.Status))
+		return s, nil
 	}
 
-	// 列表接口：Offset/Limit 换算成 page/pageSize，page 从 1 开始
+	items, err := listSessions(ctx, cp, agentID)
+	if err != nil {
+		return nil, err
+	}
+
+	fmt.Printf("\n【0/4】会话列表：%d 条\n", len(items))
+	for i := range items {
+		s := &items[i]
+		fmt.Printf("      - %s  status=%-8s source=%-6s %s\n",
+			s.SessionID, orEmpty(s.Status), orEmpty(s.Source), s.Name)
+	}
+
+	// 只对 IDLE/ACTIVE 的候选去取详情，找第一个能拿到端点的
+	candidates := 0
+	for i := range items {
+		s := &items[i]
+		if s.Status != "IDLE" && s.Status != "ACTIVE" {
+			continue
+		}
+		candidates++
+		if listOnly {
+			continue // 只列模式：不逐个取详情，避免触发沙箱唤醒
+		}
+		full, err := describeSession(ctx, cp, agentID, s.SessionID)
+		if err != nil {
+			fmt.Printf("      ! 取详情失败 %s：%v\n", s.SessionID, err)
+			continue
+		}
+		if hasEndpoint(full.EndpointSet) {
+			fmt.Printf("\n【0/4】复用已有会话 %s（%s）\n", full.SessionID, orEmpty(full.Status))
+			return full, nil
+		}
+		fmt.Printf("      ! 会话 %s 详情里也没有端点，跳过\n", full.SessionID)
+	}
+
+	if listOnly {
+		fmt.Printf("\n【--list】共 %d 条会话，其中 IDLE/ACTIVE 候选 %d 条。只列模式不新建。\n",
+			len(items), candidates)
+		return nil, errListOnlyNoSession
+	}
+
+	fmt.Printf("\n      没有可复用会话（候选 %d 条），将新建。\n", candidates)
+	return createSession(ctx, cp, agentID)
+}
+
+// listSessions 列该 Agent 下全部会话。顶层与元素字段名 camelCase / PascalCase 都兼容。
+func listSessions(ctx context.Context, cp *controlPlane, agentID string) ([]sessionInfo, error) {
 	listPath := "/sessions?pageSize=100&AgentId=" + url.QueryEscape(agentID)
 	data, err := cp.call(ctx, "DescribeAgentSessionList", http.MethodGet, listPath, nil)
 	if err != nil {
 		return nil, err
 	}
+	if debugRaw {
+		fmt.Printf("\n[raw] DescribeAgentSessionList %s\n%s\n", listPath, indentJSON(data))
+	}
 	var list struct {
-		SessionSet []sessionInfo `json:"sessionSet"`
+		A []sessionInfo `json:"SessionSet"`
+		B []sessionInfo `json:"sessionSet"`
 	}
 	if err := json.Unmarshal(data, &list); err != nil {
 		return nil, fmt.Errorf("解析会话列表失败：%w", err)
 	}
-	for i := range list.SessionSet {
-		s := &list.SessionSet[i]
-		if (s.Status == "IDLE" || s.Status == "ACTIVE") && len(s.EndpointSet) > 0 {
-			fmt.Printf("\n【0/4】复用已有会话 %s（%s）\n", s.SessionID, s.Status)
-			return s, nil
-		}
+	items := list.A
+	if len(items) == 0 {
+		items = list.B
 	}
+	for i := range items {
+		items[i].norm()
+	}
+	return items, nil
+}
 
-	// 新建：路径参数与请求体同名字段等价
+// describeSession 取单个会话详情 —— EndpointSet 只有这个接口才给。
+func describeSession(ctx context.Context, cp *controlPlane, agentID, sessionID string) (*sessionInfo, error) {
+	path := fmt.Sprintf("/agents/%s/sessions/%s", url.PathEscape(agentID), url.PathEscape(sessionID))
+	data, err := cp.call(ctx, "DescribeAgentSession", http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if debugRaw {
+		fmt.Printf("\n[raw] DescribeAgentSession %s\n%s\n", path, indentJSON(data))
+	}
+	var s sessionInfo
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("解析会话信息失败：%w", err)
+	}
+	s.norm()
+	for j := range s.EndpointSet {
+		s.EndpointSet[j].norm()
+	}
+	return &s, nil
+}
+
+// createSession 新建会话。这是会产生沙箱和计费的动作，调用前务必确认真的需要。
+func createSession(ctx context.Context, cp *controlPlane, agentID string) (*sessionInfo, error) {
 	createPath := fmt.Sprintf("/agents/%s/sessions", url.PathEscape(agentID))
-	data, err = cp.call(ctx, "CreateAgentSession", http.MethodPost, createPath,
+	data, err := cp.call(ctx, "CreateAgentSession", http.MethodPost, createPath,
 		map[string]any{"AgentId": agentID})
 	if err != nil {
 		return nil, err
+	}
+	if debugRaw {
+		fmt.Printf("\n[raw] CreateAgentSession %s\n%s\n", createPath, indentJSON(data))
 	}
 	var s sessionInfo
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("解析新建会话结果失败：%w", err)
 	}
+	s.norm()
 	if s.SessionID == "" {
 		return nil, errors.New("CreateAgentSession 没有返回 SessionId")
 	}
 	fmt.Printf("\n【0/4】新建会话 %s\n", s.SessionID)
 	fmt.Println("      ⚠️ 这是真实沙箱，不会因空闲回收；下次运行会复用它")
 
-	// 新建返回的 SessionId 通常够用，但 EndpointSet 可能缺失，补一次详情
-	if len(s.EndpointSet) == 0 {
-		path := fmt.Sprintf("/agents/%s/sessions/%s", url.PathEscape(agentID), url.PathEscape(s.SessionID))
-		if data, err := cp.call(ctx, "DescribeAgentSession", http.MethodGet, path, nil); err == nil {
-			_ = json.Unmarshal(data, &s)
+	// 新建的返回体一般不含端点，补一次详情
+	if !hasEndpoint(s.EndpointSet) {
+		if full, err := describeSession(ctx, cp, agentID, s.SessionID); err == nil {
+			s = *full
 		}
 	}
 	return &s, nil
+}
+
+func hasEndpoint(items []endpointItem) bool {
+	for _, e := range items {
+		if e.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// indentJSON 只用于 --raw 调试输出，缩进失败时原样返回。
+func indentJSON(data []byte) string {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, data, "", "  "); err != nil {
+		return string(data)
+	}
+	return buf.String()
+}
+
+func orEmpty(v string) string {
+	if v == "" {
+		return "-"
+	}
+	return v
 }

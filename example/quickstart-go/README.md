@@ -43,11 +43,24 @@ cp .env.example .env
 
 提问文本直接跟在命令后面，不用引号也支持多词。
 
+## 调试开关
+
+```bash
+# 只列会话，不新建、不进对话、不取详情（纯只读）
+./quickstart-go --list
+
+# 附带控制面原始 JSON，用于核对字段名
+./quickstart-go --list --raw
+./quickstart-go "问题" --raw
+```
+
+两个开关都可与提问文本混用，解析时会先从参数里摘出来，不会被当成提问内容。
+
 ## 四个步骤
 
 | 步骤 | 做什么 | 对应协议 |
 |---|---|---|
-| ① 会话 | 按 `SESSION_ID` 取 → 找已有 `IDLE`/`ACTIVE` → 都没有才新建 | `CreateAgentSession` / `DescribeAgentSession` / `DescribeAgentSessionList` |
+| ① 会话 | 按 `SESSION_ID` 取 → 列会话挑 `IDLE`/`ACTIVE` 候选 → 逐个取详情补端点 → 都没有才新建 | `CreateAgentSession` / `DescribeAgentSession` / `DescribeAgentSessionList` |
 | ② 建连 | GET 建 SSE 长连接，再走 `initialize`、`session/load` | `acp/README.md` §3.2、§4.1、§4.2 |
 | ③ 对话 | `session/prompt`，流式打印正文、工具调用、上下文水位 | §4.3、§4.4 |
 | ④ 统计 | `stopReason`、`usage`、`traceId`、事件分布，最后 DELETE 断开 | §3.5 |
@@ -134,6 +147,34 @@ SSE 的 `: heartbeat <时间戳>` 不带数据，但说明连接还在。`readSS
 `CreateAgentSession` 非幂等，每次调用拉起一个真实沙箱；服务端没有销毁接口，
 也没有空闲回收。所以这里的顺序是「指定 ID → 复用 IDLE/ACTIVE → 最后才新建」，
 不要在循环里反复创建。
+
+### 8. 会话列表不带端点
+
+`DescribeAgentSessionList` 返回的会话对象只有 `SessionId`、`Status`、`Source`、
+`SessionName` 等列表字段，**没有 `EndpointSet`**。端点只有 `DescribeAgentSession`
+（单条详情）才给。
+
+若照直觉写成「列表里筛出 `Status` 为 `IDLE` 且 `EndpointSet` 非空的会话」，
+`EndpointSet` 恒为空，条件永不成立，结果是**每次运行都新建会话**，沙箱持续累积。
+
+正确顺序是两段式：列表只用来挑候选，候选再逐条取详情拿端点。新建接口的返回体
+同样不含端点，创建后也要补一次详情。
+
+```go
+// 错：列表里没有 EndpointSet，这个条件永远为假
+if (s.Status == "IDLE" || s.Status == "ACTIVE") && len(s.EndpointSet) > 0 { }
+
+// 对：列表挑候选，详情取端点
+for _, s := range items {
+    if s.Status != "IDLE" && s.Status != "ACTIVE" { continue }
+    full, _ := describeSession(ctx, cp, agentID, s.SessionID)
+    if hasEndpoint(full.EndpointSet) { return full, nil }
+}
+```
+
+诊断这类字段缺失，最直接的办法是把原始 JSON 打出来（`--raw`），
+不要靠猜命名风格。`encoding/json` 在 tag 不匹配时**不报错、只给零值**，
+字段名猜错和字段不存在表现完全一样。
 
 ### 9. traceId 要用 `crypto/rand`
 
